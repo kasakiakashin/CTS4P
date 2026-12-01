@@ -87,6 +87,11 @@ def is_running():
     return clock_service is not None and clock_service.clock_speed != _clock_enums()[0].PAUSED
 
 
+def is_modal_pause(name, args):
+    """The automatic pause the game requests while a menu/dialog is open (not the pause button)."""
+    return name in PAUSE_CMDS and bool(args) and args[0] in _MODAL_HANDLES
+
+
 def is_unpause(name, args):
     """True for a deliberate "play" (not the automatic unpause sent when a dialog closes)."""
     if name in UNPAUSE_CMDS:
@@ -104,9 +109,13 @@ def handle(guest, name, args):
     if clock_service is None:
         return False
     if name in PAUSE_CMDS:
+        if is_modal_pause(name, args):
+            return True  # a guest's open menu/dialog never stops the shared clock (only its pause button does)
         _push(guest, clock_service, args[0] if args else "From Command")
         return True
     if name in UNPAUSE_CMDS:
+        if (args[0] if args else "") in _MODAL_HANDLES and not any(e[2] == args[0] for e in _requests(guest)):
+            return True  # matching modal pause was never applied
         _pop(guest, clock_service, args[0] if args else "From Command")
         return True
     if name == TOGGLE_CMD:

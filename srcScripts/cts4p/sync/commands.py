@@ -77,6 +77,8 @@ def _make_forwarder(name, invoker):
             return True
         if state.is_host and state.guests:
             presence.on_pick(state.local_name or "host", name, args)
+            if guest_clock.is_modal_pause(name, args) and any(g.synced for g in state.guests.values()):
+                return True  # with players connected, the host's menus/dialogs don't freeze everyone
             if guest_clock.is_unpause(name, args):
                 # The host wants to play: nothing a guest left behind may keep them frozen.
                 released = sum(guest_clock.release_all(g, "host despausou") for g in list(state.guests.values()))

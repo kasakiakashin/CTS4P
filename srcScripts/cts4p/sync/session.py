@@ -59,6 +59,7 @@ def handle_event(event):
     elif name == "bb_msg":
         lot_hash.request_check()  # a build operation reached the simulation
     elif name == "bb_replayed":
+        lot_hash.set_ops_waiting(False)  # queued builds were applied
         lot_hash.request_check()
     elif name == "bb_replay_failed":
         log.warn("a replicated build operation failed here: {}", data)
@@ -72,6 +73,7 @@ def handle_event(event):
         elif state.is_host:
             lot_hash.request_check(delay=2.0)
     elif name == "bb_deferred":
+        lot_hash.set_ops_waiting(True)
         log.notice("Construção recebida ({}): entre no Modo Construção (F2) para ela aparecer.".format(data.get("queued", 1)))
     elif name == "compat":
         log.info("content check with {}: {}", data.get("name"), data.get("summary"))

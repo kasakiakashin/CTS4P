@@ -472,7 +472,7 @@ void run_p2p_host(const std::string& offer_file, const std::string& answer_file)
     c.check(got_offer, "generated serverless P2P offer code");
     if (!got_offer) exit_with(c, "p2p host");
     const std::string offer = status()["session"].value("p2p_local_code", "");
-    c.check(offer.rfind("CTS4P-O1-", 0) == 0, "offer code has CTS4P-O1- prefix");
+    c.check(offer.rfind("CTS4P-O2-", 0) == 0, "offer uses the compact v2 code (CTS4P-O2-)");
     std::printf("  offer code length: %zu chars\n", offer.size());
     std::ofstream(offer_file) << offer;
 
@@ -507,7 +507,7 @@ void run_p2p_join(const std::string& offer_file, const std::string& answer_file)
     c.check(got_answer, "generated serverless P2P answer code");
     if (!got_answer) exit_with(c, "p2p guest");
     const std::string answer = status()["session"].value("p2p_local_code", "");
-    c.check(answer.rfind("CTS4P-A1-", 0) == 0, "answer code has CTS4P-A1- prefix");
+    c.check(answer.rfind("CTS4P-A2-", 0) == 0, "answer uses the compact v2 code (CTS4P-A2-)");
     std::ofstream(answer_file) << answer;
 
     c.check(wait_until(any_ready, 30s), "serverless P2P connected to host");

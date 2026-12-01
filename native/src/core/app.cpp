@@ -93,7 +93,12 @@ void bootstrap() {
     }
     log::info("game window found ({}); installing DX11 hooks", static_cast<void*>(hwnd));
     dx11::Callbacks cb;
-    cb.on_present = &overlay::on_present;
+    // Every frame: draw the overlay, then apply queued remote build ops. build::pump() only runs
+    // them when this is the game's client->sim dispatch thread, so this is a no-op elsewhere.
+    cb.on_present = [](IDXGISwapChain* sc) {
+        overlay::on_present(sc);
+        build::pump();
+    };
     cb.on_before_resize = &overlay::on_before_resize;
     cb.on_after_resize = &overlay::on_after_resize;
     if (!dx11::install(cb)) log::error("DX11 hooks failed; overlay unavailable (networking still runs)");

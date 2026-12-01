@@ -28,7 +28,8 @@ from cts4p.sync.state import state
 
 PERIOD = 60.0
 DEBOUNCE = 3.0
-HEAL_COOLDOWN = 120.0
+HEAL_COOLDOWN = 300.0
+HEAL_STREAK = 3          # consecutive mismatches before healing automatically
 
 _last_local = None
 _pending_check_at = None
@@ -36,6 +37,7 @@ _last_periodic = 0.0
 _mismatch_streak = 0
 _last_heal = 0.0
 _last_heal_text = ""
+_ops_waiting = False     # remote build ops queued until Build Mode: our lot is expected to lag
 
 
 def _r(v):
@@ -124,6 +126,13 @@ def broadcast(reason):
     _report(digest, "Host: hash enviado aos convidados ({}; {} blocos, valor {})".format(reason, summary["blocks"], summary["value"]))
 
 
+def set_ops_waiting(waiting):
+    global _ops_waiting, _mismatch_streak
+    _ops_waiting = bool(waiting)
+    if waiting:
+        _mismatch_streak = 0
+
+
 def on_host_hash(data):
     """Guest side: compare with our own lot and warn without tearing down the live stream."""
     global _mismatch_streak, _last_heal, _last_heal_text
@@ -136,13 +145,20 @@ def on_host_hash(data):
         _mismatch_streak = 0
         _report(digest, "Idêntico ao host ({} blocos)".format(summary["blocks"]))
         return
+    if _ops_waiting or _in_build_buy():
+        # Received builds are still queued (or we're mid-edit): a difference is expected.
+        _report(digest, "Diferente do host (construções aguardando o Modo Construção)")
+        return
     _mismatch_streak += 1
     log.info("lot hash mismatch #{}: local {} vs host {} ({})", _mismatch_streak, digest, data.get("hash"), data.get("summary"))
-    if _mismatch_streak < 2 or time.monotonic() - _last_heal < HEAL_COOLDOWN:
+    if _mismatch_streak < HEAL_STREAK or time.monotonic() - _last_heal < HEAL_COOLDOWN:
         _report(digest, "Diferente do host ({}x) - conferindo de novo".format(_mismatch_streak))
         return
+    # The difference persisted across several checks with nothing pending: heal from the host's
+    # save (at most once per HEAL_COOLDOWN, so this can never loop).
     _mismatch_streak = 0
     _last_heal = time.monotonic()
-    _last_heal_text = time.strftime("%H:%M:%S") + " - lote divergente (use Enviar agora ou cts4p.resync se precisar)"
-    _report(digest, "Lote divergente do host (use Enviar agora no host se algo faltou)")
-    log.notice("Aviso: o lote parece diferente do host. Se alguma construção faltou, peça ao host para clicar em 'Enviar agora' ou digite cts4p.resync.")
+    _last_heal_text = time.strftime("%H:%M:%S") + " - lote divergente, pedido o lote do host"
+    _report(digest, "Lote divergente do host: corrigindo automaticamente")
+    log.notice("O lote ficou diferente do host. Buscando o lote do host para corrigir...")
+    bridge.send_net(messages.RESYNC_REQUEST, messages.encode_json({"reason": "lot_hash"}), target=state.host_peer or "")

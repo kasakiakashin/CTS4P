@@ -54,10 +54,13 @@ def on_build_mode(player_name, entering):
     _publish({"name": player_name, "mode": "construção" if entering else "vivo"})
 
 
-def on_remote(data):
+def on_remote(data, sender=None):
     """Presence received from another player (host relays guests to each other)."""
     if not isinstance(data, dict) or not data.get("name"):
         return
     bridge.request({"op": "presence", **data})
     if state.is_host:
-        bridge.send_net(messages.PRESENCE, messages.encode_json(data), reliable=False)
+        encoded = messages.encode_json(data)
+        for peer_id in list(state.guests.keys()):
+            if peer_id != sender:
+                bridge.send_net(messages.PRESENCE, encoded, target=peer_id, reliable=False)

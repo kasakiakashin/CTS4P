@@ -7,6 +7,7 @@
 #include <cstring>
 #include <deque>
 #include <format>
+#include <sstream>
 #include <string>
 #include <thread>
 
@@ -32,14 +33,15 @@ namespace cts4p::panels {
 namespace {
 
 using Clock = std::chrono::steady_clock;
+using net::ConnectionKind;
 using net::LinkState;
 using net::SessionMode;
 using net::StepStatus;
 namespace th = theme;
 
 constexpr auto kToastLife = std::chrono::seconds(6);
-constexpr float kWindowW = 640.0f;
-constexpr float kWindowH = 660.0f;
+constexpr float kWindowW = 660.0f;
+constexpr float kWindowH = 680.0f;
 
 struct Toast {
     std::string text;
@@ -49,6 +51,13 @@ std::deque<Toast> g_toasts;
 
 char g_name_buf[64] = {};
 char g_code_buf[16] = {};
+char g_direct_addr_buf[128] = {};
+int g_direct_port = 7777;
+char g_p2p_offer_buf[4096] = {};
+char g_p2p_answer_buf[4096] = {};
+char g_sig_url_buf[256] = {};
+char g_ice_buf[512] = {};
+char g_chat_buf[256] = {};
 int g_initial_tab = -1;  // demo/screenshot: tab to open first
 std::jthread g_rescan;
 
@@ -71,6 +80,45 @@ double best_ping(const net::SessionSnapshot& s) {
     for (const auto& p : s.peers)
         if (p.state == LinkState::Ready && p.rtt_ms >= 0 && (best < 0 || p.rtt_ms < best)) best = p.rtt_ms;
     return best;
+}
+
+void paste_clipboard_into(char* dst, size_t cap) {
+    if (const char* clip = ImGui::GetClipboardText(); clip && *clip) {
+        strncpy_s(dst, cap, clip, _TRUNCATE);
+    }
+}
+
+std::string join_ice(const std::vector<std::string>& servers) {
+    std::string out;
+    for (size_t i = 0; i < servers.size(); ++i) {
+        if (i) out += "; ";
+        out += servers[i];
+    }
+    return out;
+}
+
+std::vector<std::string> split_ice(const std::string& raw) {
+    std::vector<std::string> out;
+    std::string cur;
+    auto flush = [&] {
+        size_t a = 0;
+        while (a < cur.size() && std::isspace(static_cast<unsigned char>(cur[a]))) ++a;
+        size_t b = cur.size();
+        while (b > a && std::isspace(static_cast<unsigned char>(cur[b - 1]))) --b;
+        if (b > a) out.push_back(cur.substr(a, b - a));
+        cur.clear();
+    };
+    for (char c : raw) {
+        if (c == ';' || c == ',' || c == '\n' || c == '\r') flush();
+        else cur.push_back(c);
+    }
+    flush();
+    return out;
+}
+
+bool mode_pill_button(const char* label, bool selected, float width) {
+    if (selected) return th::primary_button(label, {width, 32});
+    return th::ghost_button(label, {width, 32});
 }
 
 // ------------------------------------------------------------------ header
@@ -242,54 +290,252 @@ void together_card(const ui::ViewModel& vm) {
     th::end_card();
 }
 
-void tab_room(const ui::ViewModel& vm) {
+void draw_idle_direct(const ui::ViewModel& vm) {
+    auto& session = net::Session::instance();
+    const float w = (ImGui::GetContentRegionAvail().x - 12) * 0.5f;
+
+    th::begin_card("create_direct", {w, 214});
+    th::heading(th::kIconHome, "Hospedar (Direto / VPN)");
+    th::muted("Radmin VPN, Tailscale, Hamachi ou rede local. Sem servidor externo.");
+    ImGui::Spacing();
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("Porta:");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(90);
+    if (ImGui::InputInt("##dport", &g_direct_port, 0, 0)) {
+        if (g_direct_port < 1) g_direct_port = 1;
+        if (g_direct_port > 65535) g_direct_port = 65535;
+    }
+    if (!vm.session.local_addresses.empty()) {
+        const auto& top = vm.session.local_addresses.front();
+        ImGui::TextColored(top.is_vpn ? th::kAccent : th::kInfo, "%s: %s", top.label.c_str(), top.ip.c_str());
+    } else {
+        th::muted("Abra o Radmin VPN ou conecte na rede.");
+    }
+    ImGui::SetCursorPosY(ImGui::GetWindowHeight() - 52);
+    if (th::primary_button(std::format("{}  Abrir servidor", th::kIconAdd).c_str(), {-1, 38})) {
+        config().direct_port = static_cast<uint16_t>(g_direct_port);
+        config().save(config_path());
+        session.host_direct(static_cast<uint16_t>(g_direct_port));
+    }
+    th::end_card();
+
+    ImGui::SameLine(0, 12);
+    th::begin_card("join_direct", {w, 214});
+    th::heading(th::kIconEnter, "Conectar por IP");
+    th::muted("Cole o IP (ou IP:Porta) do Radmin/VPN/LAN do host.");
+    ImGui::Spacing();
+    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 66);
+    const bool enter = ImGui::InputTextWithHint("##daddr", "26.x.x.x:7777", g_direct_addr_buf, sizeof(g_direct_addr_buf),
+                                                ImGuiInputTextFlags_EnterReturnsTrue);
+    ImGui::SameLine(0, 6);
+    if (th::ghost_button("Colar##d", {60, 0})) paste_clipboard_into(g_direct_addr_buf, sizeof(g_direct_addr_buf));
+    ImGui::SetCursorPosY(ImGui::GetWindowHeight() - 52);
+    if (th::primary_button(std::format("{}  Conectar", th::kIconEnter).c_str(), {-1, 38}) || enter) {
+        config().last_direct_address = g_direct_addr_buf;
+        config().save(config_path());
+        session.join_direct(g_direct_addr_buf);
+    }
+    th::end_card();
+}
+
+void draw_idle_p2p() {
+    auto& session = net::Session::instance();
+    const float w = (ImGui::GetContentRegionAvail().x - 12) * 0.5f;
+
+    th::begin_card("create_p2p", {w, 214});
+    th::heading(th::kIconLink, "Hospedar (P2P sem VPN)");
+    th::muted("Gera um convite para mandar no Discord/WhatsApp. Conecta direto pela internet, sem VPN e sem servidor.");
+    ImGui::SetCursorPosY(ImGui::GetWindowHeight() - 52);
+    if (th::primary_button(std::format("{}  Criar convite P2P", th::kIconAdd).c_str(), {-1, 38})) {
+        g_p2p_answer_buf[0] = '\0';
+        session.host_p2p_manual();
+    }
+    th::end_card();
+
+    ImGui::SameLine(0, 12);
+    th::begin_card("join_p2p", {w, 214});
+    th::heading(th::kIconEnter, "Entrar com convite P2P");
+    th::muted("Cole o convite (CTS4P-O1-...) que o host enviou.");
+    ImGui::Spacing();
+    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 66);
+    const bool enter = ImGui::InputTextWithHint("##p2poffer", "CTS4P-O1-...", g_p2p_offer_buf, sizeof(g_p2p_offer_buf),
+                                                ImGuiInputTextFlags_EnterReturnsTrue);
+    ImGui::SameLine(0, 6);
+    if (th::ghost_button("Colar##o", {60, 0})) paste_clipboard_into(g_p2p_offer_buf, sizeof(g_p2p_offer_buf));
+    ImGui::SetCursorPosY(ImGui::GetWindowHeight() - 52);
+    if (th::primary_button(std::format("{}  Gerar resposta", th::kIconEnter).c_str(), {-1, 38}) || enter) {
+        session.join_p2p_manual(g_p2p_offer_buf);
+    }
+    th::end_card();
+}
+
+void draw_idle_signaling(const ui::ViewModel& vm) {
+    auto& session = net::Session::instance();
+    const float w = (ImGui::GetContentRegionAvail().x - 12) * 0.5f;
+
+    th::begin_card("create_sig", {w, 178});
+    th::heading(th::kIconHome, "Hospedar (CTS-XXXX)");
+    th::muted("Abre uma sala com código curto usando o servidor de sinalização.");
+    ImGui::SetCursorPosY(ImGui::GetWindowHeight() - 52);
+    if (th::primary_button(std::format("{}  Criar sala", th::kIconAdd).c_str(), {-1, 38})) session.host();
+    th::end_card();
+
+    ImGui::SameLine(0, 12);
+    th::begin_card("join_sig", {w, 178});
+    th::heading(th::kIconEnter, "Entrar na sala");
+    th::muted("Digite o código que o host passou.");
+    ImGui::SetNextItemWidth(-1);
+    const bool enter = ImGui::InputTextWithHint("##code", "CTS-XXXX", g_code_buf, sizeof(g_code_buf),
+                                                ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CharsUppercase);
+    ImGui::SetCursorPosY(ImGui::GetWindowHeight() - 52);
+    if (th::primary_button(std::format("{}  Entrar na sala", th::kIconEnter).c_str(), {-1, 38}) || enter) session.join(g_code_buf);
+    th::end_card();
+
+    if (vm.signaling_url.find("127.0.0.1") != std::string::npos || vm.signaling_url.find("localhost") != std::string::npos ||
+        vm.signaling_url.find("SEU-SUBDOMINIO") != std::string::npos) {
+        ImGui::Spacing();
+        ImGui::TextColored(th::kWarn, "%s  Servidor configurado: %s", th::kIconWarning, vm.signaling_url.c_str());
+        th::muted("Sem servidor próprio? Use 'Direto / VPN' (Radmin) ou 'P2P Direto' acima, ou mude o endereço em Avançado.");
+    }
+}
+
+void draw_active_room_card(const ui::ViewModel& vm) {
     auto& session = net::Session::instance();
     const auto& s = vm.session;
+    const size_t n = ready_peers(s);
 
-    if (s.mode == SessionMode::Idle) {
-        const float w = (ImGui::GetContentRegionAvail().x - 12) * 0.5f;
-        th::begin_card("create", {w, 172});
-        th::heading(th::kIconHome, "Hospedar");
-        th::muted("Abra uma sala no seu jogo e passe o código para os amigos.");
-        ImGui::SetCursorPosY(ImGui::GetWindowHeight() - 54);
-        if (th::primary_button(std::format("{}  Criar sala", th::kIconAdd).c_str(), {-1, 40})) session.host();
-        th::end_card();
-        ImGui::SameLine(0, 12);
-        th::begin_card("join", {w, 172});
-        th::heading(th::kIconEnter, "Entrar");
-        th::muted("Digite o código que o host passou.");
-        ImGui::SetNextItemWidth(-1);
-        const bool enter = ImGui::InputTextWithHint("##code", "CTS-XXXX", g_code_buf, sizeof(g_code_buf),
-                                                    ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CharsUppercase);
-        ImGui::SetCursorPosY(ImGui::GetWindowHeight() - 54);
-        if (th::primary_button(std::format("{}  Entrar na sala", th::kIconEnter).c_str(), {-1, 40}) || enter) session.join(g_code_buf);
-        th::end_card();
+    th::begin_card("room", {-1, 0});
+    if (s.kind == ConnectionKind::Direct) {
+        if (s.mode == SessionMode::Hosting) {
+            th::heading(th::kIconHome, std::format("Servidor Direto / VPN  ·  porta {}", s.direct_port).c_str());
+            if (s.local_addresses.empty()) {
+                th::muted("Nenhum IP detectado. Abra o Radmin VPN ou verifique sua rede.");
+            } else {
+                th::muted("Envie um dos endereços abaixo para seu amigo conectar:");
+                for (size_t i = 0; i < s.local_addresses.size() && i < 5; ++i) {
+                    const auto& a = s.local_addresses[i];
+                    const std::string addr = std::format("{}:{}", a.ip, s.direct_port);
+                    ImGui::PushID(static_cast<int>(i));
+                    th::pill(a.label.c_str(), a.is_vpn ? th::kAccent : th::kInfo);
+                    ImGui::SameLine(0, 10);
+                    ImGui::PushFont(th::strong(), 0.0f);
+                    ImGui::TextUnformatted(addr.c_str());
+                    ImGui::PopFont();
+                    ImGui::SameLine(0, 12);
+                    if (th::ghost_button(std::format("{}  Copiar", th::kIconCopy).c_str())) {
+                        ImGui::SetClipboardText(addr.c_str());
+                        session.notice("Copiado: " + addr);
+                    }
+                    ImGui::PopID();
+                }
+            }
+            if (th::ghost_button(std::format("{}  Atualizar IPs", th::kIconSync).c_str())) session.refresh_local_addresses();
+        } else {
+            th::muted("Conectado diretamente a");
+            ImGui::PushFont(th::strong(), th::big_size());
+            ImGui::TextColored(th::kAccent, "%s", s.room.c_str());
+            ImGui::PopFont();
+        }
+    } else if (s.kind == ConnectionKind::P2PManual) {
+        th::heading(th::kIconLink, s.mode == SessionMode::Hosting ? "Sala P2P Direta (Host)" : "Conexão P2P Direta");
+        if (s.p2p_gathering) {
+            ImGui::TextColored(th::kWarn, "%s  Coletando endereço P2P (aguarde ~2s)...", th::kIconSync);
+        } else if (s.mode == SessionMode::Hosting && !s.p2p_local_code.empty()) {
+            ImGui::TextColored(th::kAccent, "%s  1. Convite pronto! Copie e envie no Discord/WhatsApp:", th::kIconCheck);
+            if (th::primary_button(std::format("{}  Copiar convite P2P", th::kIconCopy).c_str())) {
+                ImGui::SetClipboardText(s.p2p_local_code.c_str());
+                session.notice("Convite P2P copiado! Envie para seu amigo.");
+            }
+            ImGui::SameLine();
+            th::muted("(%zu caracteres)", s.p2p_local_code.size());
+            ImGui::Spacing();
+            ImGui::TextUnformatted("2. Cole a resposta (CTS4P-A1-...) que seu amigo mandou de volta:");
+            ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 168);
+            const bool enter = ImGui::InputTextWithHint("##p2pans", "CTS4P-A1-...", g_p2p_answer_buf, sizeof(g_p2p_answer_buf),
+                                                        ImGuiInputTextFlags_EnterReturnsTrue);
+            ImGui::SameLine(0, 6);
+            if (th::ghost_button("Colar##a", {60, 0})) paste_clipboard_into(g_p2p_answer_buf, sizeof(g_p2p_answer_buf));
+            ImGui::SameLine(0, 6);
+            if (th::primary_button("Confirmar", {96, 0}) || enter) {
+                if (session.p2p_accept_answer(g_p2p_answer_buf)) g_p2p_answer_buf[0] = '\0';
+            }
+            th::muted("Dica: conclua em até ~2 min; se o roteador/CGNAT bloquear, use Direto / VPN (Radmin).");
+        } else if (s.mode == SessionMode::Hosting) {
+            if (th::ghost_button(std::format("{}  Convidar outro amigo (novo convite P2P)", th::kIconAdd).c_str())) {
+                g_p2p_answer_buf[0] = '\0';
+                session.p2p_new_invite();
+            }
+        } else if (s.mode == SessionMode::Joining && n == 0 && !s.p2p_local_code.empty()) {
+            ImGui::TextColored(th::kAccent, "%s  Resposta pronta! Copie e envie de volta para o host:", th::kIconCheck);
+            if (th::primary_button(std::format("{}  Copiar resposta P2P", th::kIconCopy).c_str())) {
+                ImGui::SetClipboardText(s.p2p_local_code.c_str());
+                session.notice("Resposta P2P copiada! Envie para o host.");
+            }
+            ImGui::SameLine();
+            th::muted("Aguardando o host confirmar...");
+            th::muted("Dica: envie logo (em até ~2 min); se o roteador/CGNAT bloquear, use Direto / VPN (Radmin).");
+        }
     } else {
-        th::begin_card("room", {-1, 0});
         th::muted(s.mode == SessionMode::Hosting ? "Código da sua sala" : "Você está na sala");
         ImGui::PushFont(th::strong(), th::big_size());
         ImGui::TextColored(th::kAccent, "%s", s.room.c_str());
         ImGui::PopFont();
         ImGui::SameLine(0, 16);
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 12);
-        if (th::ghost_button(std::format("{}  Copiar", th::kIconCopy).c_str())) ImGui::SetClipboardText(s.room.c_str());
-        const size_t n = ready_peers(s);
-        if (n) {
-            const double ping = best_ping(s);
-            ImGui::TextColored(th::kAccent, "%s", th::kIconPeople);
-            ImGui::SameLine();
-            ImGui::Text("%zu %s conectado%s", n, n == 1 ? "jogador" : "jogadores", n == 1 ? "" : "s");
-            if (ping >= 0) {
-                ImGui::SameLine(0, 16);
-                ImGui::TextColored(th::ping_color(ping), "%.0f ms", ping);
-            }
-        } else {
-            ImGui::TextColored(th::kWarn, "%s", th::kIconSync);
-            ImGui::SameLine();
-            ImGui::TextUnformatted(s.mode == SessionMode::Hosting ? "Esperando alguém entrar..." : "Conectando ao host...");
+        if (th::ghost_button(std::format("{}  Copiar", th::kIconCopy).c_str())) {
+            ImGui::SetClipboardText(s.room.c_str());
+            session.notice("Código copiado: " + s.room);
         }
-        th::end_card();
+    }
 
+    ImGui::Spacing();
+    if (n) {
+        const double ping = best_ping(s);
+        ImGui::TextColored(th::kAccent, "%s", th::kIconPeople);
+        ImGui::SameLine();
+        ImGui::Text("%zu %s conectado%s", n, n == 1 ? "jogador" : "jogadores", n == 1 ? "" : "s");
+        if (ping >= 0) {
+            ImGui::SameLine(0, 16);
+            ImGui::TextColored(th::ping_color(ping), "%.0f ms", ping);
+        }
+    } else {
+        ImGui::TextColored(th::kWarn, "%s", th::kIconSync);
+        ImGui::SameLine();
+        ImGui::TextWrapped("%s", s.status.c_str());
+    }
+    th::end_card();
+}
+
+void tab_room(const ui::ViewModel& vm) {
+    auto& session = net::Session::instance();
+    const auto& s = vm.session;
+
+    if (s.mode == SessionMode::Idle) {
+        const std::string& cm = vm.connection_mode.empty() ? config().connection_mode : vm.connection_mode;
+        const float bw = (ImGui::GetContentRegionAvail().x - 16) / 3.0f;
+        if (mode_pill_button("Direto / VPN", cm == "direct", bw)) {
+            config().connection_mode = "direct";
+            config().save(config_path());
+            session.refresh_local_addresses();
+        }
+        ImGui::SameLine(0, 8);
+        if (mode_pill_button("P2P Direto", cm == "p2p", bw)) {
+            config().connection_mode = "p2p";
+            config().save(config_path());
+        }
+        ImGui::SameLine(0, 8);
+        if (mode_pill_button("Sala CTS-XXXX", cm == "signaling", bw)) {
+            config().connection_mode = "signaling";
+            config().save(config_path());
+        }
+        ImGui::Spacing();
+
+        if (cm == "p2p") draw_idle_p2p();
+        else if (cm == "signaling") draw_idle_signaling(vm);
+        else draw_idle_direct(vm);
+    } else {
+        draw_active_room_card(vm);
         ImGui::Spacing();
         save_card(vm);
         ImGui::Spacing();
@@ -309,17 +555,37 @@ void tab_room(const ui::ViewModel& vm) {
 
     ImGui::Spacing();
     if (ImGui::CollapsingHeader("Avançado")) {
-        ImGui::SetNextItemWidth(200);
+        ImGui::SetNextItemWidth(220);
         ImGui::InputTextWithHint("##name", "Seu nome", g_name_buf, sizeof(g_name_buf));
         ImGui::SameLine();
         if (th::ghost_button("Salvar nome") && g_name_buf[0] != '\0') {
             config().nickname = g_name_buf;
             config().save(config_path());
             session.set_local_name(config().nickname);
+            session.notice("Nome salvo: " + config().nickname);
         }
-        th::muted("Servidor: %s", vm.signaling_url.c_str());
-        if (vm.signaling_url.find("127.0.0.1") != std::string::npos || vm.signaling_url.find("localhost") != std::string::npos)
-            ImGui::TextColored(th::kWarn, "Servidor local: só funciona nesta rede. Veja o LEIA-ME para jogar pela internet.");
+
+        ImGui::Spacing();
+        th::muted("Servidor de sinalização (para o modo Sala CTS-XXXX):");
+        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 86);
+        ImGui::InputTextWithHint("##sigurl", "wss://seu-worker.workers.dev/ws", g_sig_url_buf, sizeof(g_sig_url_buf));
+        ImGui::SameLine();
+        if (th::ghost_button("Salvar##sig", {78, 0}) && g_sig_url_buf[0] != '\0') {
+            config().signaling_url = g_sig_url_buf;
+            config().save(config_path());
+            session.notice("Servidor de sinalização salvo.");
+        }
+
+        th::muted("Servidores ICE (STUN / TURN, separados por ponto-e-vírgula):");
+        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 86);
+        ImGui::InputTextWithHint("##ice", "stun:stun.l.google.com:19302; turn:user:pass@host:3478", g_ice_buf, sizeof(g_ice_buf));
+        ImGui::SameLine();
+        if (th::ghost_button("Salvar##ice", {78, 0})) {
+            config().ice_servers = split_ice(g_ice_buf);
+            config().save(config_path());
+            session.notice("Servidores STUN/TURN salvos.");
+        }
+
         ImGui::Spacing();
         self_test_block(vm);
     }
@@ -376,6 +642,31 @@ void tab_players(const ui::ViewModel& vm) {
         ImGui::Separator();
         player_row(vm, p.name.empty() ? p.id : p.name, p.role == "host" ? "host" : "convidado", p.rtt_ms, p.state, false);
         if (!p.error.empty() && p.state != LinkState::Ready) th::muted("%s", p.error.c_str());
+    }
+    th::end_card();
+
+    ImGui::Spacing();
+    th::begin_card("chat", {-1, 0});
+    th::heading(th::kIconChat, "Chat da sala");
+    ImGui::BeginChild("chatlog", {0, 120}, ImGuiChildFlags_Borders);
+    for (const auto& line : s.chat) {
+        if (line.system) {
+            th::muted("* %s", line.text.c_str());
+        } else {
+            ImGui::TextColored(th::kAccent, "%s:", line.from.c_str());
+            ImGui::SameLine();
+            ImGui::TextWrapped("%s", line.text.c_str());
+        }
+    }
+    if (ImGui::GetScrollY() >= ImGui::GetScrollMaxY()) ImGui::SetScrollHereY(1.0f);
+    ImGui::EndChild();
+    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 86);
+    const bool send_enter = ImGui::InputTextWithHint("##chatmsg", "Escreva uma mensagem...", g_chat_buf, sizeof(g_chat_buf),
+                                                     ImGuiInputTextFlags_EnterReturnsTrue);
+    ImGui::SameLine();
+    if ((th::ghost_button("Enviar", {78, 0}) || send_enter) && g_chat_buf[0] != '\0') {
+        net::Session::instance().send_chat(g_chat_buf);
+        g_chat_buf[0] = '\0';
     }
     th::end_card();
 
@@ -548,6 +839,10 @@ void on_overlay_ready() {
     // Show the name actually in use (config nickname, or the Windows user name fallback).
     const std::string name = net::Session::instance().snapshot().local_name;
     strncpy_s(g_name_buf, name.c_str(), _TRUNCATE);
+    g_direct_port = config().direct_port;
+    strncpy_s(g_direct_addr_buf, config().last_direct_address.c_str(), _TRUNCATE);
+    strncpy_s(g_sig_url_buf, config().signaling_url.c_str(), _TRUNCATE);
+    strncpy_s(g_ice_buf, join_ice(config().ice_servers).c_str(), _TRUNCATE);
     if (auto tab = paths::env(L"CTS4P_UI_TAB")) g_initial_tab = _wtoi(tab->c_str());
     if (config().show_welcome_toast && !ui::demo_mode())
         g_toasts.push_back({std::format("CTS4P {} ativo  ·  aperte {} para abrir", kModVersion, key_name(config().overlay_key)), Clock::now()});

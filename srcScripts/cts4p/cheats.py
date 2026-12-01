@@ -4,7 +4,7 @@ import json
 import sims4.commands
 
 from cts4p.native.bridge import bridge
-from cts4p.sync import commands, guest, host
+from cts4p.sync import commands, guest, guest_clock, host, savesync
 from cts4p.sync.state import state
 from cts4p.version import VERSION
 
@@ -37,3 +37,16 @@ def cts4p_resync(_connection=None):
         out("CTS4P: pedi um save novo ao host")
     else:
         out("CTS4P: nenhuma sessão ativa (INSERT para abrir o painel)")
+
+
+@sims4.commands.Command("cts4p.unpause", command_type=sims4.commands.CommandType.Live)
+def cts4p_unpause(_connection=None):
+    """Host: drops every pause the guests are holding (emergency exit if the clock is stuck)."""
+    out = sims4.commands.CheatOutput(_connection)
+    if not state.is_host:
+        out("CTS4P: só o host pode usar este comando")
+        return
+    for g in list(state.guests.values()):
+        guest_clock.release_all(g, "cts4p.unpause")
+    savesync.release_pause_by_host()
+    out("CTS4P: pausas dos convidados removidas")

@@ -49,7 +49,12 @@ std::optional<std::string> windows_root_bundle() {
         std::filesystem::create_directories(file.parent_path(), ec);
         std::ofstream(file, std::ios::binary | std::ios::trunc) << pem;
         log::info("TLS: exported {} trusted root certificates for wss:// verification", count);
-        return file.string();
+        // OpenSSL's narrow fopen on Windows uses the ANSI codepage; convert to an 8.3 short path
+        // when possible so non-ASCII Windows usernames (e.g. João, Usuário) always verify cleanly.
+        wchar_t short_buf[MAX_PATH * 2]{};
+        const DWORD n = GetShortPathNameW(file.c_str(), short_buf, static_cast<DWORD>(std::size(short_buf)));
+        if (n > 0 && n < std::size(short_buf)) return paths::to_utf8(std::wstring(short_buf, n));
+        return paths::to_utf8(file.wstring());
     }();
     return path;
 }

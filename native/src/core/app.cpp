@@ -109,6 +109,15 @@ const char* mode_name(net::SessionMode m) {
     return "?";
 }
 
+const char* kind_name(net::ConnectionKind k) {
+    switch (k) {
+        case net::ConnectionKind::Direct: return "direct";
+        case net::ConnectionKind::P2PManual: return "p2p";
+        case net::ConnectionKind::Signaling: return "signaling";
+    }
+    return "?";
+}
+
 }  // namespace
 
 void start() {
@@ -156,6 +165,9 @@ std::string status_json() {
     const size_t first = snap.chat.size() > 20 ? snap.chat.size() - 20 : 0;
     for (size_t i = first; i < snap.chat.size(); ++i)
         chat.push_back({{"from", snap.chat[i].from}, {"text", snap.chat[i].text}, {"system", snap.chat[i].system}});
+    json addrs = json::array();
+    for (const auto& a : snap.local_addresses)
+        addrs.push_back({{"ip", a.ip}, {"label", a.label}, {"adapter", a.adapter}, {"is_vpn", a.is_vpn}});
     const json j{{"mod_version", kModVersion},
                  {"protocol", kProtocolVersion},
                  {"api", kApiVersion},
@@ -173,7 +185,21 @@ std::string status_json() {
                    {"width", ov.width.load()},
                    {"height", ov.height.load()}}},
                  {"session",
-                  {{"mode", mode_name(snap.mode)}, {"local_name", snap.local_name}, {"room", snap.room}, {"status", snap.status}, {"error", snap.error}, {"signaling_open", snap.signaling_open}, {"peers", peers}, {"chat", chat}, {"compat", compat}}},
+                  {{"mode", mode_name(snap.mode)},
+                   {"kind", kind_name(snap.kind)},
+                   {"local_name", snap.local_name},
+                   {"room", snap.room},
+                   {"status", snap.status},
+                   {"error", snap.error},
+                   {"signaling_open", snap.signaling_open},
+                   {"direct_port", snap.direct_port},
+                   {"local_addresses", addrs},
+                   {"p2p_local_code", snap.p2p_local_code},
+                   {"p2p_gathering", snap.p2p_gathering},
+                   {"p2p_waiting_answer", snap.p2p_waiting_answer},
+                   {"peers", peers},
+                   {"chat", chat},
+                   {"compat", compat}}},
                  {"transfers", transfers},
                  {"build",
                   {{"installed", bs.installed},

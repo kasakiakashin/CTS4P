@@ -34,6 +34,11 @@ CTS4P_API int32_t cts4p_selftest(int32_t kind, const char* url, char* out, uint3
 // cts4p_status_json() for progress. `code`/`text` are UTF-8. Return 1 if the request was accepted.
 CTS4P_API int32_t cts4p_session_host();
 CTS4P_API int32_t cts4p_session_join(const char* code);
+CTS4P_API int32_t cts4p_session_host_direct(uint16_t port);
+CTS4P_API int32_t cts4p_session_join_direct(const char* address);
+CTS4P_API int32_t cts4p_session_host_p2p();
+CTS4P_API int32_t cts4p_session_join_p2p(const char* offer_code);
+CTS4P_API int32_t cts4p_session_p2p_answer(const char* answer_code);
 CTS4P_API int32_t cts4p_session_leave();
 CTS4P_API int32_t cts4p_session_chat(const char* text);
 

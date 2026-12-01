@@ -1,8 +1,12 @@
 {
+  "connection_mode": "direct",
+  "direct_port": 7777,
+  "last_direct_address": "",
   "signaling_url": "wss://cts4p-signal.SEU-SUBDOMINIO.workers.dev/ws",
   "ice_servers": [
     "stun:stun.l.google.com:19302",
-    "stun:stun1.l.google.com:19302"
+    "stun:stun1.l.google.com:19302",
+    "stun:stun.cloudflare.com:3478"
   ],
   "nickname": "",
   "overlay_key": 45,

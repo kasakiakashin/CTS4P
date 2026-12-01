@@ -1,6 +1,10 @@
 #include "net/peer_link.h"
 
+#include <winsock2.h>
+#include <ws2tcpip.h>
+
 #include <cstring>
+#include <format>
 
 #include <nlohmann/json.hpp>
 #include <rtc/rtc.hpp>
@@ -16,6 +20,8 @@ using Clock = std::chrono::steady_clock;
 
 constexpr const char* kReliableLabel = "reliable";
 constexpr const char* kFastLabel = "fast";
+constexpr size_t kMaxTcpQueueBytes = 32u << 20;  // 32 MiB hard safety cap
+constexpr int kConnectTimeoutSec = 10;
 
 int64_t now_us() {
     return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
@@ -25,7 +31,52 @@ bool is_terminal(LinkState s) {
     return s == LinkState::Closed || s == LinkState::Failed || s == LinkState::Incompatible;
 }
 
+void configure_tcp_socket(SOCKET s) {
+    int one = 1;
+    setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one));
+    setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&one), sizeof(one));
+    int buf = 512 * 1024;
+    setsockopt(s, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&buf), sizeof(buf));
+    setsockopt(s, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&buf), sizeof(buf));
+}
+
+bool recv_exact(SOCKET s, void* out, size_t n) {
+    auto* p = static_cast<char*>(out);
+    size_t got = 0;
+    while (got < n) {
+        const int r = recv(s, p + got, static_cast<int>(std::min<size_t>(n - got, 65536)), 0);
+        if (r <= 0) return false;
+        got += static_cast<size_t>(r);
+    }
+    return true;
+}
+
+bool send_all(SOCKET s, const void* data, size_t n) {
+    const auto* p = static_cast<const char*>(data);
+    size_t sent = 0;
+    while (sent < n) {
+        const int r = ::send(s, p + sent, static_cast<int>(std::min<size_t>(n - sent, 65536)), 0);
+        if (r <= 0) return false;
+        sent += static_cast<size_t>(r);
+    }
+    return true;
+}
+
+void join_or_detach(std::thread& t) {
+    if (!t.joinable()) return;
+    if (t.get_id() == std::this_thread::get_id()) t.detach();
+    else t.join();
+}
+
 }  // namespace
+
+bool ensure_winsock() {
+    static const bool ok = [] {
+        WSADATA wsa{};
+        return WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
+    }();
+    return ok;
+}
 
 const char* state_name(LinkState s) {
     switch (s) {
@@ -42,18 +93,38 @@ const char* state_name(LinkState s) {
 
 std::shared_ptr<PeerLink> PeerLink::create(std::string remote_id, bool offerer, const rtc::Configuration& config,
                                            LocalIdentity me, LinkCallbacks callbacks) {
-    auto link = std::make_shared<PeerLink>(Private{}, std::move(remote_id), std::move(me), std::move(callbacks));
-    link->setup(offerer, config);
+    auto link = std::make_shared<PeerLink>(Private{}, std::move(remote_id), TransportKind::WebRTC, std::move(me), std::move(callbacks));
+    link->setup_webrtc(offerer, config);
     return link;
 }
 
-PeerLink::PeerLink(Private, std::string remote_id, LocalIdentity me, LinkCallbacks callbacks)
-    : id_(std::move(remote_id)), me_(std::move(me)), cb_(std::move(callbacks)) {
+std::shared_ptr<PeerLink> PeerLink::create_direct_accepted(std::string remote_id, uintptr_t accepted_socket,
+                                                           LocalIdentity me, LinkCallbacks callbacks) {
+    auto link = std::make_shared<PeerLink>(Private{}, std::move(remote_id), TransportKind::DirectTcp, std::move(me), std::move(callbacks));
+    link->setup_direct_accepted(accepted_socket);
+    return link;
+}
+
+std::shared_ptr<PeerLink> PeerLink::create_direct_connect(std::string remote_id, std::string host, uint16_t port,
+                                                          LocalIdentity me, LinkCallbacks callbacks) {
+    auto link = std::make_shared<PeerLink>(Private{}, std::move(remote_id), TransportKind::DirectTcp, std::move(me), std::move(callbacks));
+    link->setup_direct_connect(std::move(host), port);
+    return link;
+}
+
+PeerLink::PeerLink(Private, std::string remote_id, TransportKind transport, LocalIdentity me, LinkCallbacks callbacks)
+    : id_(std::move(remote_id)), transport_(transport), me_(std::move(me)), cb_(std::move(callbacks)) {
     info_.id = id_;
+    info_.transport = transport;
     info_.created_at = Clock::now();
 }
 
 PeerLink::~PeerLink() {
+    closing_ = true;
+    close_socket();
+    send_cv_.notify_all();
+    join_or_detach(tcp_send_thread_);
+    join_or_detach(tcp_recv_thread_);
     if (pc_) {
         try {
             pc_->close();
@@ -62,7 +133,7 @@ PeerLink::~PeerLink() {
     }
 }
 
-void PeerLink::setup(bool offerer, const rtc::Configuration& config) {
+void PeerLink::setup_webrtc(bool offerer, const rtc::Configuration& config) {
     pc_ = std::make_shared<rtc::PeerConnection>(config);
     std::weak_ptr<PeerLink> weak = weak_from_this();
 
@@ -76,13 +147,27 @@ void PeerLink::setup(bool offerer, const rtc::Configuration& config) {
             self->cb_.send_signal(json{{"kind", "candidate"}, {"candidate", std::string(c)}, {"mid", c.mid()}});
         }
     });
+    pc_->onGatheringStateChange([weak](rtc::PeerConnection::GatheringState gs) {
+        if (gs != rtc::PeerConnection::GatheringState::Complete) return;
+        auto self = weak.lock();
+        if (!self || !self->cb_.on_gathering_done) return;
+        if (self->gathering_notified_.exchange(true)) return;
+        auto [type, sdp] = self->local_description();
+        if (!sdp.empty()) self->cb_.on_gathering_done(self->id_, type, sdp);
+    });
     pc_->onStateChange([weak](rtc::PeerConnection::State st) {
         auto self = weak.lock();
         if (!self) return;
         using S = rtc::PeerConnection::State;
-        if (st == S::Failed) self->set_state(LinkState::Failed, "conexão ICE falhou (NAT/firewall?)");
-        else if (st == S::Disconnected) self->set_state(LinkState::Failed, "conexão perdida");
-        else if (st == S::Closed) self->set_state(LinkState::Closed);
+        if (st == S::Failed) {
+            self->set_state(LinkState::Failed, "conexão ICE falhou (NAT/firewall? tente modo Direto/VPN ou configure TURN)");
+        } else if (st == S::Disconnected) {
+            // ICE Disconnected is transient and often recovers on brief Wi-Fi hiccups;
+            // only log here and let ICE transition to Connected or Failed/Closed.
+            log::warn("peer {}: ICE temporarily disconnected (waiting for recovery)", self->id_);
+        } else if (st == S::Closed) {
+            self->set_state(LinkState::Closed);
+        }
     });
 
     set_state(LinkState::Connecting);
@@ -97,6 +182,14 @@ void PeerLink::setup(bool offerer, const rtc::Configuration& config) {
             if (auto self = weak.lock()) self->attach(dc);
         });
     }
+}
+
+std::pair<std::string, std::string> PeerLink::local_description() const {
+    if (!pc_) return {};
+    if (auto desc = pc_->localDescription()) {
+        return {desc->typeString(), std::string(*desc)};
+    }
+    return {};
 }
 
 void PeerLink::attach(const std::shared_ptr<rtc::DataChannel>& dc) {
@@ -128,13 +221,233 @@ void PeerLink::attach(const std::shared_ptr<rtc::DataChannel>& dc) {
     if (dc->isOpen()) on_channel_open();
 }
 
-void PeerLink::on_channel_open() {
-    std::shared_ptr<rtc::DataChannel> reliable;
+// ------------------------------------------------------------------ Direct TCP
+void PeerLink::setup_direct_accepted(uintptr_t sock) {
+    ensure_winsock();
     {
-        std::scoped_lock lock(mutex_);
-        reliable = reliable_;
+        std::scoped_lock lock(sock_mutex_);
+        sock_ = sock;
     }
-    if (!reliable || !reliable->isOpen()) return;
+    configure_tcp_socket(static_cast<SOCKET>(sock));
+    set_state(LinkState::Connecting);
+    start_tcp_io();
+    on_channel_open();
+}
+
+void PeerLink::setup_direct_connect(std::string host, uint16_t port) {
+    ensure_winsock();
+    set_state(LinkState::Connecting);
+    std::weak_ptr<PeerLink> weak = weak_from_this();
+    tcp_recv_thread_ = std::thread([this, weak, host = std::move(host), port] {
+        auto keep_alive = weak.lock();
+        if (!keep_alive) return;
+
+        addrinfo hints{};
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        hints.ai_protocol = IPPROTO_TCP;
+        addrinfo* res = nullptr;
+        const std::string port_str = std::to_string(port);
+        const int gai = getaddrinfo(host.c_str(), port_str.c_str(), &hints, &res);
+        if (gai != 0 || !res) {
+            set_state(LinkState::Failed, std::format("endereço '{}' não encontrado", host));
+            return;
+        }
+
+        SOCKET connected = INVALID_SOCKET;
+        std::string last_err = "sem resposta do host";
+        for (addrinfo* ai = res; ai != nullptr && !closing_.load(); ai = ai->ai_next) {
+            SOCKET s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+            if (s == INVALID_SOCKET) continue;
+
+            // Non-blocking connect with timeout so wrong IPs never freeze.
+            u_long nonblock = 1;
+            ioctlsocket(s, FIONBIO, &nonblock);
+            const int rc = ::connect(s, ai->ai_addr, static_cast<int>(ai->ai_addrlen));
+            bool ok = (rc == 0);
+            if (!ok) {
+                const int wsa_err = WSAGetLastError();
+                if (wsa_err == WSAEWOULDBLOCK || wsa_err == WSAEINPROGRESS) {
+                    const auto deadline = Clock::now() + std::chrono::seconds(kConnectTimeoutSec);
+                    while (!closing_.load() && Clock::now() < deadline) {
+                        fd_set wfds, efds;
+                        FD_ZERO(&wfds);
+                        FD_ZERO(&efds);
+                        FD_SET(s, &wfds);
+                        FD_SET(s, &efds);
+                        timeval tv{0, 200000};  // 200 ms slices so close() cancels quickly
+                        const int sel = select(0, nullptr, &wfds, &efds, &tv);
+                        if (sel > 0) {
+                            int so_err = 0;
+                            int so_len = sizeof(so_err);
+                            getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&so_err), &so_len);
+                            if (so_err == 0 && FD_ISSET(s, &wfds)) {
+                                ok = true;
+                            } else {
+                                last_err = so_err == WSAECONNREFUSED ? "conexão recusada (host abriu a sala na mesma porta?)"
+                                                                     : std::format("erro de rede ({})", so_err);
+                            }
+                            break;
+                        }
+                    }
+                    if (!ok && !closing_.load() && Clock::now() >= deadline) {
+                        last_err = "tempo esgotado (verifique IP, porta, Radmin/VPN e Firewall)";
+                    }
+                } else {
+                    last_err = wsa_err == WSAECONNREFUSED ? "conexão recusada (host abriu a sala?)"
+                                                          : std::format("erro ao conectar ({})", wsa_err);
+                }
+            }
+            if (ok && !closing_.load()) {
+                nonblock = 0;
+                ioctlsocket(s, FIONBIO, &nonblock);
+                configure_tcp_socket(s);
+                connected = s;
+                break;
+            }
+            closesocket(s);
+        }
+        freeaddrinfo(res);
+
+        if (closing_.load()) {
+            if (connected != INVALID_SOCKET) closesocket(connected);
+            return;
+        }
+        if (connected == INVALID_SOCKET) {
+            set_state(LinkState::Failed, last_err);
+            return;
+        }
+        {
+            std::scoped_lock lock(sock_mutex_);
+            sock_ = static_cast<uintptr_t>(connected);
+        }
+        tcp_send_thread_ = std::thread([this, weak] {
+            if (auto guard = weak.lock()) tcp_send_loop();
+        });
+        on_channel_open();
+        tcp_recv_loop();
+    });
+}
+
+void PeerLink::start_tcp_io() {
+    std::weak_ptr<PeerLink> weak = weak_from_this();
+    tcp_send_thread_ = std::thread([this, weak] {
+        if (auto guard = weak.lock()) tcp_send_loop();
+    });
+    tcp_recv_thread_ = std::thread([this, weak] {
+        if (auto guard = weak.lock()) tcp_recv_loop();
+    });
+}
+
+bool PeerLink::enqueue_tcp(MsgType type, std::span<const std::byte> payload) {
+    if (closing_.load()) return false;
+    auto wire = encode(type, seq_.fetch_add(1), payload);
+    const uint32_t frame_len = static_cast<uint32_t>(wire.size());
+    if (frame_len == 0 || frame_len > kMaxMessageSize) return false;
+
+    std::vector<std::byte> framed(4 + frame_len);
+    std::memcpy(framed.data(), &frame_len, 4);
+    std::memcpy(framed.data() + 4, wire.data(), frame_len);
+    const size_t bytes = framed.size();
+
+    {
+        std::scoped_lock lock(send_mutex_);
+        if (closing_.load()) return false;
+        if (tcp_buffered_.load() + bytes > kMaxTcpQueueBytes) {
+            log::warn("peer {}: TCP send queue full ({} bytes), dropping {}", id_, tcp_buffered_.load(), type_name(type));
+            return false;
+        }
+        send_queue_.push_back(std::move(framed));
+        tcp_buffered_.fetch_add(bytes);
+    }
+    send_cv_.notify_one();
+    return true;
+}
+
+void PeerLink::tcp_send_loop() {
+    for (;;) {
+        std::vector<std::byte> frame;
+        {
+            std::unique_lock lock(send_mutex_);
+            send_cv_.wait(lock, [this] { return closing_.load() || !send_queue_.empty(); });
+            if (send_queue_.empty()) {
+                if (closing_.load()) break;
+                continue;
+            }
+            frame = std::move(send_queue_.front());
+            send_queue_.pop_front();
+        }
+        SOCKET s = INVALID_SOCKET;
+        {
+            std::scoped_lock lock(sock_mutex_);
+            s = static_cast<SOCKET>(sock_);
+        }
+        if (s == INVALID_SOCKET || !send_all(s, frame.data(), frame.size())) {
+            tcp_buffered_.fetch_sub(frame.size());
+            if (!closing_.load()) set_state(LinkState::Failed, "conexão direta interrompida");
+            close_socket();
+            break;
+        }
+        tcp_buffered_.fetch_sub(frame.size());
+    }
+}
+
+void PeerLink::tcp_recv_loop() {
+    std::vector<std::byte> buf;
+    for (;;) {
+        SOCKET s = INVALID_SOCKET;
+        {
+            std::scoped_lock lock(sock_mutex_);
+            s = static_cast<SOCKET>(sock_);
+        }
+        if (s == INVALID_SOCKET || closing_.load()) break;
+
+        uint32_t frame_len = 0;
+        if (!recv_exact(s, &frame_len, 4)) {
+            if (!closing_.load() && !is_terminal(state_.load())) set_state(LinkState::Closed, "conexão encerrada");
+            break;
+        }
+        if (frame_len < kHeaderSize || frame_len > kMaxMessageSize) {
+            set_state(LinkState::Failed, "quadro inválido na conexão direta");
+            break;
+        }
+        buf.resize(frame_len);
+        if (!recv_exact(s, buf.data(), frame_len)) {
+            if (!closing_.load() && !is_terminal(state_.load())) set_state(LinkState::Closed, "conexão encerrada");
+            break;
+        }
+        on_raw(nullptr, std::span<const std::byte>(buf.data(), buf.size()));
+    }
+    closing_ = true;
+    close_socket();
+    send_cv_.notify_all();
+}
+
+void PeerLink::close_socket() {
+    SOCKET s = INVALID_SOCKET;
+    {
+        std::scoped_lock lock(sock_mutex_);
+        if (sock_ != ~uintptr_t{0}) {
+            s = static_cast<SOCKET>(sock_);
+            sock_ = ~uintptr_t{0};
+        }
+    }
+    if (s != INVALID_SOCKET) {
+        ::shutdown(s, SD_BOTH);
+        closesocket(s);
+    }
+}
+
+// ------------------------------------------------------------------ Common Protocol
+void PeerLink::on_channel_open() {
+    if (transport_ == TransportKind::WebRTC) {
+        std::shared_ptr<rtc::DataChannel> reliable;
+        {
+            std::scoped_lock lock(mutex_);
+            reliable = reliable_;
+        }
+        if (!reliable || !reliable->isOpen()) return;
+    }
     if (state_ == LinkState::Connecting) set_state(LinkState::Open);
     if (!hello_sent_.exchange(true)) {
         const json hello{{"proto", kProtocolVersion},
@@ -165,11 +478,19 @@ void PeerLink::on_raw(const std::shared_ptr<rtc::DataChannel>& from, std::span<c
             }
             return;
         }
-        case MsgType::Ping: send_on(from, MsgType::Pong, msg->payload); return;
+        case MsgType::Ping:
+            if (transport_ == TransportKind::DirectTcp) enqueue_tcp(MsgType::Pong, msg->payload);
+            else send_on(from, MsgType::Pong, msg->payload);
+            return;
         case MsgType::Pong: on_pong(*msg); return;
         case MsgType::Bye: {
             const json j = json::parse(msg->payload_string(), nullptr, false);
             set_state(LinkState::Closed, j.is_object() ? j.value("reason", "") : "");
+            if (transport_ == TransportKind::DirectTcp) {
+                closing_ = true;
+                close_socket();
+                send_cv_.notify_all();
+            }
             return;
         }
         default:
@@ -223,7 +544,7 @@ void PeerLink::on_pong(const Message& m) {
 void PeerLink::maybe_ready() {
     if (hello_received_ && ack_received_ && state_ == LinkState::Open) {
         set_state(LinkState::Ready);
-        log::info("peer {} ({}) ready", id_, info().name);
+        log::info("peer {} ({}) ready ({})", id_, info().name, transport_ == TransportKind::DirectTcp ? "direct-tcp" : "webrtc");
     }
 }
 
@@ -256,33 +577,65 @@ bool PeerLink::send_on(const std::shared_ptr<rtc::DataChannel>& dc, MsgType type
 }
 
 bool PeerLink::send(MsgType type, const std::string& payload, bool reliable) {
+    const auto span = std::as_bytes(std::span(payload.data(), payload.size()));
+    if (transport_ == TransportKind::DirectTcp) return enqueue_tcp(type, span);
     std::shared_ptr<rtc::DataChannel> dc;
     {
         std::scoped_lock lock(mutex_);
         dc = (reliable || !fast_ || !fast_->isOpen()) ? reliable_ : fast_;
     }
-    return send_on(dc, type, std::as_bytes(std::span(payload.data(), payload.size())));
+    return send_on(dc, type, span);
 }
 
 void PeerLink::ping() {
     if (state_ != LinkState::Ready) return;
     const int64_t t = now_us();
+    {
+        std::scoped_lock lock(mutex_);
+        info_.pings_sent++;
+    }
+    const auto span = std::as_bytes(std::span(&t, 1));
+    if (transport_ == TransportKind::DirectTcp) {
+        enqueue_tcp(MsgType::Ping, span);
+        return;
+    }
     std::shared_ptr<rtc::DataChannel> dc;
     {
         std::scoped_lock lock(mutex_);
         dc = (fast_ && fast_->isOpen()) ? fast_ : reliable_;
-        info_.pings_sent++;
     }
-    send_on(dc, MsgType::Ping, std::as_bytes(std::span(&t, 1)));
+    send_on(dc, MsgType::Ping, span);
 }
 
 void PeerLink::handle_signal(const nlohmann::json& signal) {
+    if (transport_ != TransportKind::WebRTC || !pc_) return;
     try {
         const std::string kind = signal.value("kind", "");
         if (kind == "description") {
             pc_->setRemoteDescription(rtc::Description(signal.at("sdp").get<std::string>(), signal.at("type").get<std::string>()));
+            std::vector<std::pair<std::string, std::string>> queued;
+            {
+                std::scoped_lock lock(mutex_);
+                remote_desc_set_ = true;
+                queued.swap(pending_candidates_);
+            }
+            for (const auto& [cand, mid] : queued) {
+                try {
+                    pc_->addRemoteCandidate(rtc::Candidate(cand, mid));
+                } catch (const std::exception& e) {
+                    log::warn("peer {}: buffered candidate rejected: {}", id_, e.what());
+                }
+            }
         } else if (kind == "candidate") {
-            pc_->addRemoteCandidate(rtc::Candidate(signal.at("candidate").get<std::string>(), signal.value("mid", "")));
+            const std::string cand = signal.at("candidate").get<std::string>();
+            const std::string mid = signal.value("mid", "");
+            bool ready = false;
+            {
+                std::scoped_lock lock(mutex_);
+                ready = remote_desc_set_;
+                if (!ready && pending_candidates_.size() < 64) pending_candidates_.emplace_back(cand, mid);
+            }
+            if (ready) pc_->addRemoteCandidate(rtc::Candidate(cand, mid));
         }
     } catch (const std::exception& e) {
         log::warn("peer {}: bad signal: {}", id_, e.what());
@@ -290,8 +643,32 @@ void PeerLink::handle_signal(const nlohmann::json& signal) {
 }
 
 void PeerLink::close(const std::string& reason) {
-    if (state_ == LinkState::Ready || state_ == LinkState::Open) send(MsgType::Bye, json{{"reason", reason}}.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
+    const LinkState cur = state_.load();
+    if (cur == LinkState::Ready || cur == LinkState::Open) {
+        const std::string bye = json{{"reason", reason}}.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+        if (transport_ == TransportKind::DirectTcp) {
+            // Send Bye directly on the socket if possible before shutting down.
+            SOCKET s = INVALID_SOCKET;
+            {
+                std::scoped_lock lock(sock_mutex_);
+                s = static_cast<SOCKET>(sock_);
+            }
+            if (s != INVALID_SOCKET) {
+                auto wire = encode(MsgType::Bye, seq_.fetch_add(1), std::as_bytes(std::span(bye.data(), bye.size())));
+                const uint32_t len = static_cast<uint32_t>(wire.size());
+                std::vector<std::byte> framed(4 + len);
+                std::memcpy(framed.data(), &len, 4);
+                std::memcpy(framed.data() + 4, wire.data(), len);
+                send_all(s, framed.data(), framed.size());
+            }
+        } else {
+            send(MsgType::Bye, bye);
+        }
+    }
     set_state(LinkState::Closed, reason);
+    closing_ = true;
+    close_socket();
+    send_cv_.notify_all();
     try {
         if (pc_) pc_->close();
     } catch (...) {
@@ -299,6 +676,7 @@ void PeerLink::close(const std::string& reason) {
 }
 
 size_t PeerLink::buffered_amount() const {
+    if (transport_ == TransportKind::DirectTcp) return tcp_buffered_.load();
     std::shared_ptr<rtc::DataChannel> dc;
     {
         std::scoped_lock lock(mutex_);

@@ -62,10 +62,17 @@ def handle_event(event):
         lot_hash.request_check()
     elif name == "bb_replay_failed":
         log.warn("a replicated build operation failed here: {}", data)
-        if state.is_guest and state.guest_active:
-            guest.request_resync()  # host's lot wins
+        if data.get("faulted"):
+            if state.is_guest and state.guest_active:
+                log.notice("Uma construção do host não pôde ser aplicada aqui. Pedindo o lote do host...")
+                guest.request_resync()  # host's lot wins; replication resumes after the new save
+            elif state.is_host:
+                log.notice("Uma construção de um convidado não pôde ser aplicada. Enviando seu lote para todos...")
+                host.request_save()
         elif state.is_host:
-            lot_hash.request_check(delay=0.5)
+            lot_hash.request_check(delay=2.0)
+    elif name == "bb_deferred":
+        log.notice("Construção recebida ({}): entre no Modo Construção (F2) para ela aparecer.".format(data.get("queued", 1)))
     elif name == "compat":
         log.info("content check with {}: {}", data.get("name"), data.get("summary"))
     elif name in ("save_delivered", "save_sending", "pong", "status"):

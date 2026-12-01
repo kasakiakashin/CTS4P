@@ -28,9 +28,15 @@ int main(int argc, char** argv) {
     std::printf("    %s\n", r.c_str());
     c.check(r.find("\"found\":true") != std::string::npos, "dispatcher located");
     c.check(r.find("\"how\":\"aob\"") != std::string::npos, "located by the AOB signature (unique match)");
-    c.check(r.find("\"rva\":148352") != std::string::npos, "at the RVA found by static analysis (0x24380)");
+    // Addresses move with every game patch; the runtime finds them by signature, so only
+    // require that each one was found (the probe prints the current values above).
+    c.check(r.find("\"rva\":") != std::string::npos, "dispatcher RVA reported");
     c.check(r.find("\"validated\":true") != std::string::npos, "validated by message-id constants in the body");
-    c.check(r.find("\"vtable_PkgRequestBuildBuyOpMsg\":12630920") != std::string::npos, "RTTI resolver finds PkgRequestBuildBuyOpMsg (0xc0bb88)");
-    c.check(r.find("\"vtable_LotOperations\":14111216") != std::string::npos, "RTTI resolver finds LotOperations (0xd751f0)");
+    c.check(r.find("\"vtable_PkgRequestBuildBuyOpMsg\":") != std::string::npos, "RTTI resolver finds PkgRequestBuildBuyOpMsg");
+    c.check(r.find("\"vtable_LotOperations\":") != std::string::npos, "RTTI resolver finds LotOperations");
+    c.check(r.find("\"rva_ExecuteBuildBuyOp\":") != std::string::npos, "located ExecuteBuildBuyOp (live-mode replication)");
+    c.check(r.find("\"rva_IsUserInBuildBuy\":") != std::string::npos, "located IsUserInBuildBuy (live-mode replication)");
+    c.check(r.find("\"rva_ApplyBuildBuyOp\":") != std::string::npos, "located ApplyBuildBuyOp (live-mode replication)");
+    c.check(r.find("\"rva_SendBBOpFailed\":") != std::string::npos, "located SendBBOpFailed (live-mode replication)");
     return c.finish("test_build");
 }

@@ -1,5 +1,7 @@
 #include "sync/save_transfer.h"
 
+#include <windows.h>
+
 #include <cstring>
 #include <format>
 #include <fstream>
@@ -386,9 +388,11 @@ void SaveTransfer::finish_incoming(std::string peer, uint32_t xfer, std::shared_
             if (!out) error = "falha ao gravar o save";
         }
         if (error.empty()) {
-            std::filesystem::rename(temp, target, ec);
-            if (ec) error = "falha ao renomear: " + ec.message();
-            else written = target;
+            if (!MoveFileExW(temp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                error = std::format("falha ao renomear o save (erro Windows {})", GetLastError());
+            } else {
+                written = target;
+            }
         }
     }
 

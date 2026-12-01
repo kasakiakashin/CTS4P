@@ -23,6 +23,10 @@ namespace {
 
 using json = nlohmann::json;
 using DispatchFn = uint64_t(__fastcall*)(void* self, uint32_t a2, uint32_t msg_id, uint32_t a4, void* a5, void* stream);
+using ExecBBOpFn = uint64_t(__fastcall*)(uint64_t account_id, uint64_t household_id, uint64_t zone_id, uint64_t session_id, void* op_stream);
+using IsInBBFn = bool(__fastcall*)(void* lot, uint64_t user_id, uint32_t op_flags);
+using ApplyBBOpFn = uint64_t(__fastcall*)(void* op, uint64_t session_id, uint8_t check_prereqs);
+using SendBBFailFn = uint64_t(__fastcall*)(uint32_t op_id, uint64_t account_id, uint64_t zone_id, uint32_t error_code);
 
 // Message ids handled by the dispatcher (extracted from Simulation_x64.dll 1.129.39.1030).
 struct KnownMessage {
@@ -81,6 +85,15 @@ constexpr const char* kAnchorString = "CasToZoneIFace::ZoneReservationRequest";
 constexpr size_t kMaxRecordsToFile = 5000;
 
 DispatchFn g_original = nullptr;
+ExecBBOpFn g_orig_exec_bb_op = nullptr;
+IsInBBFn g_orig_is_in_bb = nullptr;
+ApplyBBOpFn g_orig_apply_bb_op = nullptr;
+SendBBFailFn g_orig_bb_op_failed = nullptr;
+std::atomic<bool> g_exec_bb_hooked{false};
+std::atomic<int32_t> g_pending_replay_execs{0};
+thread_local bool t_replaying_bb_op = false;
+thread_local uint32_t t_replay_fail_code = 0;
+thread_local bool t_local_bb_op_failed = false;
 std::chrono::steady_clock::time_point g_t0;
 std::mutex g_mutex;
 Status g_status;
@@ -148,6 +161,8 @@ bool g_have_build_a5 = false;       // dispatch thread only
 std::atomic<bool> g_gate{false};
 std::atomic<uint64_t> g_dropped_gate{0};
 std::atomic<bool> g_replicate{true};
+std::atomic<bool> g_local_in_bb{false};     // set by Python from the game's Build Mode callbacks
+std::atomic<bool> g_replay_disabled{false};  // a replay faulted: stop until the gate reopens
 std::atomic<bool> g_in_replay{false};
 std::mutex g_queue_mutex;
 std::deque<std::vector<uint8_t>> g_replay_queue;
@@ -183,14 +198,101 @@ bool call_guarded(void* self, uint32_t channel, uint32_t msg_id, uint32_t a4, vo
     }
 }
 
+uint64_t __fastcall detour_exec_bb_op(uint64_t account_id, uint64_t household_id, uint64_t zone_id, uint64_t session_id, void* op_stream) {
+    bool is_replay = g_in_replay.load();
+    int32_t prev = g_pending_replay_execs.load();
+    while (prev > 0 && !g_pending_replay_execs.compare_exchange_weak(prev, prev - 1)) {
+    }
+    if (prev > 0) is_replay = true;
+
+    if (!is_replay) {
+        return g_orig_exec_bb_op(account_id, household_id, zone_id, session_id, op_stream);
+    }
+
+    t_replaying_bb_op = true;
+    t_replay_fail_code = 0;
+    const uint64_t ret = g_orig_exec_bb_op(account_id, household_id, zone_id, session_id, op_stream);
+    const uint32_t err = t_replay_fail_code;
+    t_replaying_bb_op = false;
+
+    const bool ok = (ret & 0xFFu) != 0;
+    if (ok) {
+        g_replayed.fetch_add(1);
+        log::info("build: remote op applied here");
+        bridge::post_event(json{{"ev", "bb_replayed"}, {"count", 1}});
+    } else {
+        g_replay_failed.fetch_add(1);
+        log::warn("build: remote op rejected by ExecuteBuildBuyOp (BBOpError {:#x})", err);
+        bridge::post_event(json{{"ev", "bb_replay_failed"}, {"faulted", false}, {"result", err}});
+    }
+    return ret;
+}
+
+bool __fastcall detour_is_in_bb(void* lot, uint64_t user_id, uint32_t op_flags) {
+    // Allow replicated Build/Buy ops from another player to apply immediately even while
+    // this player is in Live Mode (prevents BBOpError 0x1001 NotInBuildBuy).
+    if (t_replaying_bb_op) return true;
+    return g_orig_is_in_bb(lot, user_id, op_flags);
+}
+
+uint64_t __fastcall detour_apply_bb_op(void* op, uint64_t session_id, uint8_t check_prereqs) {
+    // Never force check_prereqs=0 for replays: the prerequisite pass (op vtable +0x98) is what
+    // PREPARES the op (computes its geometry and moves its state to 2). Skipped, the op's
+    // validation (vtable +0x38) finds state != 2 and fails with BBOpError 0x122 - which is why
+    // no remote wall ever applied. Kept as a pass-through for diagnostics.
+    return g_orig_apply_bb_op(op, session_id, check_prereqs);
+}
+
+uint64_t __fastcall detour_bb_op_failed(uint32_t op_id, uint64_t account_id, uint64_t zone_id, uint32_t error_code) {
+    if (t_replaying_bb_op) {
+        t_replay_fail_code = error_code;
+    } else {
+        t_local_bb_op_failed = true;
+    }
+    return g_orig_bb_op_failed(op_id, account_id, zone_id, error_code);
+}
+
+// Writes each received op and how it ended to build_capture.jsonl (data to decode failures).
+void record_remote(const std::vector<uint8_t>& frame, bool ok, uint64_t result, uint32_t bb_error) {
+    json j{{"t", std::chrono::duration<double>(std::chrono::steady_clock::now() - g_t0).count()},
+           {"name", "RemoteReplay"},
+           {"faulted", !ok},
+           {"result", result},
+           {"bb_error", bb_error},
+           {"frame", mem::hex(frame.data(), frame.size())}};
+    std::scoped_lock lock(g_mutex);
+    if (g_status.capture_to_file && g_capture.is_open() && g_status.records_written < kMaxRecordsToFile) {
+        g_capture << j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) << std::endl;
+        g_status.records_written++;
+    }
+}
+
 size_t run_replays() {
     if (!g_ctx.valid || GetCurrentThreadId() != g_ctx.thread) return 0;
+    if (g_replay_disabled) return 0;
+    if (!g_local_in_bb) {
+        // Applying ops in Live Mode crashed the game (no build session for this user):
+        // keep them queued until this player opens Build Mode.
+        static size_t announced = 0;
+        size_t queued = 0;
+        {
+            std::scoped_lock lock(g_queue_mutex);
+            queued = g_replay_queue.size();
+        }
+        if (queued && queued != announced) {
+            announced = queued;
+            bridge::post_event(json{{"ev", "bb_deferred"}, {"queued", queued}});
+        }
+        if (!queued) announced = 0;
+        return 0;
+    }
     std::deque<std::vector<uint8_t>> batch;
     {
         std::scoped_lock lock(g_queue_mutex);
         batch.swap(g_replay_queue);
     }
     size_t done = 0;
+    const bool exec_hooked = g_exec_bb_hooked.load();
     for (auto& frame : batch) {
         uint32_t msg_id = 0, channel = 0;
         std::memcpy(&msg_id, frame.data(), 4);
@@ -202,19 +304,39 @@ size_t run_replays() {
         std::memcpy(fake.data() + kStreamCapOff, &len, 4);
         std::memcpy(fake.data() + kStreamBufOff, &buf, 8);
         uint64_t result = 0;
+        if (exec_hooked) g_pending_replay_execs.fetch_add(1);
         g_in_replay = true;
+        t_replay_fail_code = 0;
         const bool ok = call_guarded(g_ctx.self, channel, msg_id, g_ctx.a4, g_ctx.a5, fake.data(), &result);
         g_in_replay = false;
+        // A fault unwinds past detour_exec_bb_op without clearing this flag; left set, every later
+        // LOCAL op would skip its prerequisite checks and its failures would go unnoticed.
+        t_replaying_bb_op = false;
+        record_remote(frame, ok, result, t_replay_fail_code);
         if (ok && result == 0) {
-            g_replayed.fetch_add(1);
+            if (!exec_hooked) g_replayed.fetch_add(1);
             ++done;
         } else {
+            if (exec_hooked) {
+                int32_t prev = g_pending_replay_execs.load();
+                while (prev > 0 && !g_pending_replay_execs.compare_exchange_weak(prev, prev - 1)) {
+                }
+            }
             g_replay_failed.fetch_add(1);
             log::warn("build: replay of {} bytes {} (result {})", frame.size(), ok ? "returned an error" : "FAULTED", result);
             bridge::post_event(json{{"ev", "bb_replay_failed"}, {"faulted", !ok}, {"result", result}});
+            if (!ok) {
+                // The game's state may be half-updated after a fault: apply nothing more and let
+                // Python ask for the host's save. Re-enabled when the gate opens again (resync).
+                g_replay_disabled = true;
+                log::error("build: replication paused after a fault inside the game; a resync is needed");
+                std::scoped_lock lock(g_queue_mutex);
+                g_replay_queue.clear();
+                break;
+            }
         }
     }
-    if (done) bridge::post_event(json{{"ev", "bb_replayed"}, {"count", done}});
+    if (done && !exec_hooked) bridge::post_event(json{{"ev", "bb_replayed"}, {"count", done}});
     return done;
 }
 
@@ -246,12 +368,13 @@ uint64_t __fastcall detour(void* self, uint32_t a2, uint32_t msg_id, uint32_t a4
         g_ctx.a4 = a4;
         g_ctx.thread = GetCurrentThreadId();
         g_dispatch_thread = g_ctx.thread;
-        if (build || !g_have_build_a5) g_ctx.a5 = a5;  // build messages carry the value build ops expect
+        if (msg_id == kRequestBuildBuyOp || msg_id == 0x2b6ec145u || !g_have_build_a5) g_ctx.a5 = a5;
         if (msg_id == kRequestBuildBuyOp) g_have_build_a5 = true;
         if (!g_build_template) capture_template(stream, msg_id);
     }
     run_replays();
 
+    std::optional<std::vector<uint8_t>> local_build_frame;
     if (msg_id == kRequestBuildBuyOp && !g_in_replay) {
         std::array<uint8_t, kStreamObjSize> obj{};
         if (auto frame = extract_frame(stream, msg_id, &obj)) {
@@ -263,7 +386,7 @@ uint64_t __fastcall detour(void* self, uint32_t a2, uint32_t msg_id, uint32_t a4
                 std::scoped_lock lock(g_queue_mutex);
                 g_last_local_frame = *frame;
             }
-            if (g_gate && g_replicate && g_send && g_send(*frame, std::string())) g_sent.fetch_add(1);
+            local_build_frame = std::move(frame);
         }
     }
 
@@ -282,7 +405,25 @@ uint64_t __fastcall detour(void* self, uint32_t a2, uint32_t msg_id, uint32_t a4
         if (auto frame = extract_frame(stream, msg_id, nullptr)) capture["frame"] = mem::hex(frame->data(), frame->size());
     }
 
+    t_local_bb_op_failed = false;
     const uint64_t result = g_original(self, a2, msg_id, a4, a5, stream);
+
+    // Send only after local execution succeeded so rejected placements aren't sent to peers.
+    if (local_build_frame && result == 0 && !t_local_bb_op_failed) {
+        if (!g_gate || !g_replicate) {
+            static std::chrono::steady_clock::time_point last_note{};
+            const auto now = std::chrono::steady_clock::now();
+            if (now - last_note > std::chrono::seconds(30)) {  // also hit when playing alone: keep it rare
+                last_note = now;
+                log::info("build: local op NOT sent ({})", g_gate ? "replication off" : "gate closed: no synced player");
+            }
+        } else if (g_send && g_send(*local_build_frame, std::string())) {
+            g_sent.fetch_add(1);
+            log::info("build: local op sent ({} bytes)", local_build_frame->size());
+        } else {
+            log::warn("build: local op could not be sent (no connected player?)");
+        }
+    }
 
     if (build) {
         Record r;
@@ -356,6 +497,50 @@ bool validate(uintptr_t fn) {
     return true;
 }
 
+struct BuildExecTargets {
+    uintptr_t exec_bb_op = 0;
+    uintptr_t is_in_bb = 0;
+    uintptr_t apply_bb_op = 0;
+    uintptr_t send_bb_fail = 0;
+};
+
+uintptr_t decode_rel32_call(uintptr_t call_addr) {
+    uint8_t op = 0;
+    int32_t disp = 0;
+    if (mem::safe_read(reinterpret_cast<const void*>(call_addr), &op, 1) != 1 || op != 0xE8) return 0;
+    if (mem::safe_read(reinterpret_cast<const void*>(call_addr + 1), &disp, 4) != 4) return 0;
+    return static_cast<uintptr_t>(static_cast<intptr_t>(call_addr + 5) + disp);
+}
+
+// Locates ExecuteBuildBuyOp and its three inner callees (IsUserInBuildBuy, ApplyBuildBuyOp,
+// SendBBOpFailed) by unique AOB + BBOpError constants (0x1001..0x1003, 0x3005) + rel32 calls.
+BuildExecTargets locate_bb_exec(const mem::Module& sim) {
+    BuildExecTargets t;
+    const auto pat_in_bb = mem::Pattern::parse("45 8B C5 48 8B D7 48 8B C8 E8 ?? ?? ?? ?? 0F B6 F8 E8");
+    if (!pat_in_bb) return t;
+    const auto hits = mem::scan(sim.text_begin, sim.text_end, *pat_in_bb, 4);
+    if (hits.size() != 1) return t;
+
+    const auto range = mem::function_at(hits.front());
+    if (!range) return t;
+    // Validate via the unique BBOpError immediates inside ExecuteBuildBuyOp.
+    for (uint32_t err : {0x1001u, 0x1002u, 0x1003u, 0x3005u}) {
+        if (!mem::contains(range->begin, range->end, le32(err))) return t;
+    }
+    t.exec_bb_op = range->begin;
+    t.is_in_bb = decode_rel32_call(hits.front() + 9);
+
+    if (auto pat_apply = mem::Pattern::parse("4C 39 71 20 74 0A BE 03 10 00 00 E9 ?? ?? ?? ?? 41 B0 01 48 8B 94 24 ?? ?? ?? ?? E8")) {
+        const auto ah = mem::scan(range->begin, range->end, *pat_apply, 2);
+        if (ah.size() == 1) t.apply_bb_op = decode_rel32_call(ah.front() + 27);
+    }
+    if (auto pat_fail = mem::Pattern::parse("41 B9 05 30 00 00 33 C9 4D 8B C6 49 8B D7 E8")) {
+        const auto fh = mem::scan(range->begin, range->end, *pat_fail, 2);
+        if (fh.size() == 1) t.send_bb_fail = decode_rel32_call(fh.front() + 14);
+    }
+    return t;
+}
+
 }  // namespace
 
 bool install() {
@@ -384,9 +569,32 @@ bool install() {
         g_capture.open(file, std::ios::out | std::ios::trunc);
         g_t0 = std::chrono::steady_clock::now();
     }
-    if (!hooks::create(reinterpret_cast<void*>(*fn), &detour, &g_original, "Simulation::ClientMessageDispatch") || !hooks::enable_all()) {
+    if (!hooks::create(reinterpret_cast<void*>(*fn), &detour, &g_original, "Simulation::ClientMessageDispatch")) {
         std::scoped_lock lock(g_mutex);
         g_status.how_found = "falha ao instalar o hook";
+        return false;
+    }
+
+    // Hook ExecuteBuildBuyOp + IsUserInBuildBuy + ApplyBuildBuyOp + SendBBOpFailed so
+    // replicated walls/items apply live even when the receiver is in Live Mode.
+    const BuildExecTargets exec = locate_bb_exec(*sim);
+    if (exec.exec_bb_op && exec.is_in_bb && exec.apply_bb_op && exec.send_bb_fail) {
+        const bool h1 = hooks::create(reinterpret_cast<void*>(exec.exec_bb_op), &detour_exec_bb_op, &g_orig_exec_bb_op, "BuildBuy::ExecuteOp");
+        const bool h2 = hooks::create(reinterpret_cast<void*>(exec.is_in_bb), &detour_is_in_bb, &g_orig_is_in_bb, "BuildBuy::IsUserInBuildBuy");
+        const bool h3 = hooks::create(reinterpret_cast<void*>(exec.apply_bb_op), &detour_apply_bb_op, &g_orig_apply_bb_op, "BuildBuy::ApplyOp");
+        const bool h4 = hooks::create(reinterpret_cast<void*>(exec.send_bb_fail), &detour_bb_op_failed, &g_orig_bb_op_failed, "BuildBuy::SendOpFailed");
+        if (h1 && h2 && h3 && h4) {
+            g_exec_bb_hooked = true;
+            log::info("build: live-mode build replication hooks active (exec {:#x}, in_bb {:#x}, apply {:#x}, fail {:#x})",
+                      exec.exec_bb_op - sim->base, exec.is_in_bb - sim->base, exec.apply_bb_op - sim->base, exec.send_bb_fail - sim->base);
+        }
+    } else {
+        log::warn("build: live-mode build execution hooks not found; remote build ops will require both players in Build Mode");
+    }
+
+    if (!hooks::enable_all()) {
+        std::scoped_lock lock(g_mutex);
+        g_status.how_found = "falha ao ativar os hooks";
         return false;
     }
     std::scoped_lock lock(g_mutex);
@@ -415,6 +623,11 @@ std::string probe(const wchar_t* module_name) {
     }
     if (auto vt = mem::find_vtable(*sim, ".?AUPkgRequestBuildBuyOpMsg@Sims4@EA@@")) out["vtable_PkgRequestBuildBuyOpMsg"] = *vt - sim->base;
     if (auto vt = mem::find_vtable(*sim, ".?AVLotOperations@BuildBuy@Sims4@EA@@")) out["vtable_LotOperations"] = *vt - sim->base;
+    const BuildExecTargets exec = locate_bb_exec(*sim);
+    if (exec.exec_bb_op) out["rva_ExecuteBuildBuyOp"] = exec.exec_bb_op - sim->base;
+    if (exec.is_in_bb) out["rva_IsUserInBuildBuy"] = exec.is_in_bb - sim->base;
+    if (exec.apply_bb_op) out["rva_ApplyBuildBuyOp"] = exec.apply_bb_op - sim->base;
+    if (exec.send_bb_fail) out["rva_SendBBOpFailed"] = exec.send_bb_fail - sim->base;
     return out.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
@@ -491,23 +704,43 @@ void on_remote_op(const std::string& from_peer, const uint8_t* data, size_t size
     }
     if (!g_gate) {  // not in the same lot state as the sender: applying it could corrupt our lot
         g_dropped_gate.fetch_add(1);
+        log::warn("build: op from {} dropped (gate closed: not synced with it yet)", from_peer);
         return;
     }
+    log::info("build: op from {} queued ({} bytes)", from_peer, size);
     std::vector<uint8_t> frame(data, data + size);
     if (relay_to_others && g_send) g_send(frame, from_peer);  // host: forward to the other guests
     std::scoped_lock lock(g_queue_mutex);
     g_replay_queue.push_back(std::move(frame));
 }
 
+void set_local_build_mode(bool on) {
+    if (g_local_in_bb.exchange(on) != on) log::info("build: local player {} Build Mode", on ? "entered" : "left");
+}
+
 void set_gate(bool open) {
-    if (g_gate.exchange(open) != open) log::info("build: replication gate {}", open ? "OPEN" : "closed");
+    if (g_gate.exchange(open) != open) {
+        log::info("build: replication gate {}", open ? "OPEN" : "closed");
+        if (open) g_replay_disabled = false;  // fresh save loaded: safe to apply ops again
+    }
     if (!open) {
         std::scoped_lock lock(g_queue_mutex);
         g_replay_queue.clear();
     }
 }
 
-size_t pump() { return run_replays(); }
+size_t pump() {
+    static bool noted = false;
+    if (!noted && g_ctx_ready && GetCurrentThreadId() != g_dispatch_thread.load()) {
+        std::scoped_lock lock(g_queue_mutex);
+        if (!g_replay_queue.empty()) {
+            noted = true;  // remote ops wait for this player's next client message to be applied
+            log::info("build: pump called off the dispatch thread (tid {} vs {}); replays wait for the next client message",
+                      GetCurrentThreadId(), g_dispatch_thread.load());
+        }
+    }
+    return run_replays();
+}
 
 bool replay_last_local() {
     std::scoped_lock lock(g_queue_mutex);

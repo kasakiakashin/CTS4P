@@ -430,6 +430,94 @@ void run_p4(const std::string& role, const std::string& url, const std::string& 
     exit_with(c, role == "host" ? "p4 host" : "p4 guest");
 }
 
+// ---------------------------------------------------------------- Direct TCP (Radmin/VPN/LAN)
+void run_direct_host(uint16_t port) {
+    test::Checker c;
+    start_runtime("dhost", "ws://127.0.0.1:8787/ws");
+    const int32_t ok = fn<int32_t (*)(uint16_t)>("cts4p_session_host_direct")(port);
+    c.check(ok == 1, "direct TCP listener opened");
+    if (!ok) exit_with(c, "direct host");
+
+    c.check(wait_until(any_ready, 20s), "direct guest connected and handshake done");
+    c.check(wait_until([](const json& s) { return has_chat(s, "oi direto vpn"); }, 10s), "received direct guest chat");
+    fn<int32_t (*)(const char*)>("cts4p_session_chat")("olá direto host");
+    c.check(wait_until([](const json& s) { return first_rtt(s) >= 0; }, 10s), "direct RTT measured");
+    std::printf("  direct rtt to guest: %.2f ms\n", first_rtt(status()));
+    std::this_thread::sleep_for(2s);
+    fn<int32_t (*)()>("cts4p_session_leave")();
+    exit_with(c, "direct host");
+}
+
+void run_direct_join(const std::string& addr) {
+    test::Checker c;
+    start_runtime("dguest", "ws://127.0.0.1:8787/ws");
+    std::this_thread::sleep_for(500ms);  // let host bind first
+    const int32_t ok = fn<int32_t (*)(const char*)>("cts4p_session_join_direct")(addr.c_str());
+    c.check(ok == 1, "direct TCP connect started");
+    c.check(wait_until(any_ready, 20s), "connected to direct host and handshake done");
+    fn<int32_t (*)(const char*)>("cts4p_session_chat")("oi direto vpn");
+    c.check(wait_until([](const json& s) { return has_chat(s, "olá direto host"); }, 10s), "received direct host chat");
+    c.check(wait_until([](const json& s) { return first_rtt(s) >= 0; }, 10s), "direct RTT measured");
+    const bool closed = wait_until([](const json& s) { return !any_ready(s); }, 10s);
+    c.check(closed, "saw direct host leave");
+    exit_with(c, "direct guest");
+}
+
+// ---------------------------------------------------------------- Serverless P2P (copy-paste Offer/Answer)
+void run_p2p_host(const std::string& offer_file, const std::string& answer_file) {
+    test::Checker c;
+    start_runtime("p2phost", "ws://127.0.0.1:8787/ws");
+    fn<int32_t (*)()>("cts4p_session_host_p2p")();
+    const bool got_offer = wait_until([](const json& s) { return !s["session"].value("p2p_local_code", "").empty(); }, 15s);
+    c.check(got_offer, "generated serverless P2P offer code");
+    if (!got_offer) exit_with(c, "p2p host");
+    const std::string offer = status()["session"].value("p2p_local_code", "");
+    c.check(offer.rfind("CTS4P-O1-", 0) == 0, "offer code has CTS4P-O1- prefix");
+    std::printf("  offer code length: %zu chars\n", offer.size());
+    std::ofstream(offer_file) << offer;
+
+    std::string answer;
+    for (int i = 0; i < 300 && answer.empty(); ++i) {
+        std::ifstream(answer_file) >> answer;
+        if (answer.empty()) std::this_thread::sleep_for(100ms);
+    }
+    c.check(!answer.empty(), "read answer code from guest");
+    if (answer.empty()) exit_with(c, "p2p host");
+    c.check(fn<int32_t (*)(const char*)>("cts4p_session_p2p_answer")(answer.c_str()) == 1, "accepted P2P answer code");
+    c.check(wait_until(any_ready, 30s), "serverless P2P connected and handshake done");
+    c.check(wait_until([](const json& s) { return has_chat(s, "oi p2p sem servidor"); }, 10s), "received P2P guest chat");
+    fn<int32_t (*)(const char*)>("cts4p_session_chat")("olá p2p host");
+    std::this_thread::sleep_for(2s);
+    fn<int32_t (*)()>("cts4p_session_leave")();
+    exit_with(c, "p2p host");
+}
+
+void run_p2p_join(const std::string& offer_file, const std::string& answer_file) {
+    test::Checker c;
+    start_runtime("p2pguest", "ws://127.0.0.1:8787/ws");
+    std::string offer;
+    for (int i = 0; i < 300 && offer.empty(); ++i) {
+        std::ifstream(offer_file) >> offer;
+        if (offer.empty()) std::this_thread::sleep_for(100ms);
+    }
+    c.check(!offer.empty(), "read offer code from host");
+    if (offer.empty()) exit_with(c, "p2p guest");
+    c.check(fn<int32_t (*)(const char*)>("cts4p_session_join_p2p")(offer.c_str()) == 1, "accepted P2P offer code");
+    const bool got_answer = wait_until([](const json& s) { return !s["session"].value("p2p_local_code", "").empty(); }, 15s);
+    c.check(got_answer, "generated serverless P2P answer code");
+    if (!got_answer) exit_with(c, "p2p guest");
+    const std::string answer = status()["session"].value("p2p_local_code", "");
+    c.check(answer.rfind("CTS4P-A1-", 0) == 0, "answer code has CTS4P-A1- prefix");
+    std::ofstream(answer_file) << answer;
+
+    c.check(wait_until(any_ready, 30s), "serverless P2P connected to host");
+    fn<int32_t (*)(const char*)>("cts4p_session_chat")("oi p2p sem servidor");
+    c.check(wait_until([](const json& s) { return has_chat(s, "olá p2p host"); }, 10s), "received P2P host chat");
+    const bool closed = wait_until([](const json& s) { return !any_ready(s); }, 10s);
+    c.check(closed, "saw P2P host leave");
+    exit_with(c, "p2p guest");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -443,6 +531,10 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    if (mode == "directhost" && argc > 2) run_direct_host(static_cast<uint16_t>(std::atoi(argv[2])));
+    if (mode == "directjoin" && argc > 2) run_direct_join(argv[2]);
+    if (mode == "p2phost" && argc > 3) run_p2p_host(argv[2], argv[3]);
+    if (mode == "p2pjoin" && argc > 3) run_p2p_join(argv[2], argv[3]);
     if ((mode == "p4host" || mode == "p4join") && argc > 4) run_p4(mode == "p4host" ? "host" : "guest", argv[2], argv[3], argv[4]);
     if ((mode == "p3host" || mode == "p3join") && argc > 3) run_p3(mode == "p3host" ? "host" : "guest", argv[2], argv[3]);
     if ((mode == "host" || mode == "join") && argc > 3) {

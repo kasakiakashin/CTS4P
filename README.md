@@ -1,6 +1,10 @@
 # CTS4P — Co-op The Sims 4 Players
 
-Mod que deixa dois ou mais jogadores no **mesmo mundo do The Sims 4**: cada um controla os próprios Sims, o host simula e o convidado vê tudo em tempo real. A conexão é **P2P (WebRTC)** e usa um código de sala `CTS-XXXX`, sem Hamachi, Radmin ou abrir portas. Tem painel próprio dentro do jogo (tecla `INSERT`).
+Mod que deixa dois ou mais jogadores no **mesmo mundo do The Sims 4**: cada um controla os próprios Sims, o host simula e o convidado vê tudo em tempo real. Suporta **3 modos de conexão** direto pelo painel dentro do jogo (tecla `INSERT`):
+
+1. **Direto / VPN (Radmin VPN, Tailscale, ZeroTier, Hamachi ou LAN):** conexão TCP direta por `IP:Porta`, sem servidor externo. O CTS4P detecta e rotula automaticamente seus IPs de VPN e rede local com botão de copiar.
+2. **P2P Direto (sem VPN e sem servidor):** conexão WebRTC P2P com códigos de convite/resposta (`CTS4P-O1-...` / `CTS4P-A1-...`) para colar no Discord/WhatsApp.
+3. **Sala `CTS-XXXX` (WebRTC + sinalização):** código curto via Cloudflare Worker gratuito ou servidor Python local.
 
 Feito sobre o antigo [ts4multiplayer](https://github.com/dptetc/ts4mp) (Python, 2019) e reescrito para a versão atual do jogo (**1.129.39.1030**, 64-bit, DX11, Python 3.7).
 
@@ -64,11 +68,21 @@ Desinstalar: `instalar.bat` > **2**. Remove só os arquivos do CTS4P e restaura 
 
 ## Jogar
 
-1. **Servidor de sinalização** (uma vez):
-   * **Internet:** publique o Worker gratuito, `cd signaling\cloudflare && npx wrangler login && npx wrangler deploy` ([guia](signaling/cloudflare/README.md)), e use `wss://…workers.dev/ws` em `Documentos\Electronic Arts\The Sims 4\Mods\cts4p\config.json` nos dois PCs.
-   * **Mesma rede:** `python signaling\python\server.py` num PC e `ws://<IP>:8787/ws` nos dois.
-2. **Host:** entre no lote > `INSERT` > **Conexão** > **Criar sala** > passe o código.
-3. **Convidado:** no menu principal > `INSERT` > digite o código > **Entrar**. Quando o save chegar: **Carregar Jogo > "CTS4P - <host>"**.
+Abra o painel com `INSERT` > aba **Sala** e escolha o modo de conexão:
+
+* **Direto / VPN (mais simples com Radmin VPN, Tailscale, Hamachi ou LAN):**
+  1. **Host:** entre no lote > escolha a porta (padrão `7777`) > **Abrir servidor** > copie seu IP do Radmin/VPN/LAN mostrado no painel.
+  2. **Convidado:** cole o `IP:Porta` > **Conectar**.
+* **P2P Direto (sem VPN e sem servidor):**
+  1. **Host:** clique em **Criar convite P2P**, copie o código `CTS4P-O1-...` e mande no Discord/WhatsApp.
+  2. **Convidado:** cole o convite, clique em **Gerar resposta**, copie o `CTS4P-A1-...` e mande de volta.
+  3. **Host:** cole a resposta e clique em **Confirmar**.
+* **Sala `CTS-XXXX` (com servidor de sinalização):**
+  1. Publique o Worker gratuito (`cd signaling\cloudflare && npx wrangler login && npx wrangler deploy`) ou rode `python signaling\python\server.py`.
+  2. Configure o endereço direto em `INSERT` > **Sala** > **Avançado** > **Servidor de sinalização**.
+  3. **Host:** **Criar sala** e passe o `CTS-XXXX`. **Convidado:** digite o código > **Entrar na sala**.
+
+Quando o save do host chegar ao convidado: **Carregar Jogo > "CTS4P - \<host\>"**.
 
 Console (`Ctrl+Shift+C`): `cts4p.status`, `cts4p.resync`.
 

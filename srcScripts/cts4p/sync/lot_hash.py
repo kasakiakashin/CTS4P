@@ -87,10 +87,19 @@ def request_check(delay=DEBOUNCE):
         _pending_check_at = time.monotonic() + delay
 
 
+def _in_build_buy():
+    zone = services.current_zone()
+    return bool(zone is not None and getattr(zone, "is_in_build_buy", False))
+
+
 def tick():
     """Called every game tick."""
     global _pending_check_at, _last_periodic
     if not state.is_host or not any(g.synced for g in state.guests.values()):
+        return
+    if _in_build_buy():
+        # Wait until the host finishes building before comparing hashes; otherwise
+        # mid-edit bursts produce transient mismatches.
         return
     now = time.monotonic()
     after_build = _pending_check_at is not None and now >= _pending_check_at
@@ -103,6 +112,8 @@ def tick():
 
 def broadcast(reason):
     global _last_local
+    if _in_build_buy():
+        return
     digest, summary = compute()
     if digest is None:
         return
@@ -114,7 +125,7 @@ def broadcast(reason):
 
 
 def on_host_hash(data):
-    """Guest side: compare with our own lot; ask for a heal after two consecutive mismatches."""
+    """Guest side: compare with our own lot and warn without tearing down the live stream."""
     global _mismatch_streak, _last_heal, _last_heal_text
     if not state.guest_active or data.get("zone_id") != services.current_zone_id():
         return
@@ -132,7 +143,6 @@ def on_host_hash(data):
         return
     _mismatch_streak = 0
     _last_heal = time.monotonic()
-    _last_heal_text = time.strftime("%H:%M:%S") + " - lote divergente, pedido save do host"
-    _report(digest, "Diferente do host: pedindo o lote do host (auto-correção)")
-    log.notice("O lote ficou diferente do host. Pedindo o estado do host para corrigir...")
-    bridge.send_net(messages.RESYNC_REQUEST, messages.encode_json({"reason": "lot_hash"}), target=state.host_peer or "")
+    _last_heal_text = time.strftime("%H:%M:%S") + " - lote divergente (use Enviar agora ou cts4p.resync se precisar)"
+    _report(digest, "Lote divergente do host (use Enviar agora no host se algo faltou)")
+    log.notice("Aviso: o lote parece diferente do host. Se alguma construção faltou, peça ao host para clicar em 'Enviar agora' ou digite cts4p.resync.")

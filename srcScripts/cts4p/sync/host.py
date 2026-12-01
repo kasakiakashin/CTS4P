@@ -5,7 +5,7 @@ import services
 from cts4p import log
 from cts4p.native.bridge import bridge
 from cts4p.net import messages
-from cts4p.sync import cas, commands, presence, savesync
+from cts4p.sync import cas, commands, guest_clock, presence, savesync
 from cts4p.sync.state import SYNC_SLOT_ID, VACCOUNT_ID_BASE, VCLIENT_ID_BASE, GuestInfo, state
 
 _next_index = 1
@@ -77,6 +77,7 @@ def create_vclient(guest):
 def destroy_vclient(guest):
     vclient, guest.vclient = guest.vclient, None
     guest.synced = False
+    guest_clock.release_all(guest, "saiu ou ressincronizando")
     if vclient is None:
         return
     state.vclients.pop(vclient.id, None)
@@ -122,7 +123,7 @@ def on_net(msg):
     elif msg.msg_type == messages.CAS_COMMIT:
         on_cas_commit(guest, messages.decode_json(msg.payload) or {})
     elif msg.msg_type == messages.PRESENCE:
-        presence.on_remote(messages.decode_json(msg.payload) or {})
+        presence.on_remote(messages.decode_json(msg.payload) or {}, sender=msg.sender)
 
 
 def on_guest_hello(guest, data):

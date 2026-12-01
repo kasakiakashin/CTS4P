@@ -39,11 +39,13 @@ def _install_build_mode_callbacks():
     """The game's official Build/Buy enter/exit callbacks (called with no arguments)."""
 
     def on_enter():
+        bridge.request({"op": "build_mode", "on": True})
         presence.on_build_mode(state.local_name or "?", True)
         if state.guest_active:
-            log.notice("Aviso: construções do convidado ainda não são transmitidas; o lote do host prevalece.")
+            log.notice("Modo Construção compartilhado (experimental): em caso de diferença, o lote do host prevalece.")
 
     def on_exit():
+        bridge.request({"op": "build_mode", "on": False})
         presence.on_build_mode(state.local_name or "?", False)
         if state.is_host:
             lot_hash.request_check(delay=1.0)

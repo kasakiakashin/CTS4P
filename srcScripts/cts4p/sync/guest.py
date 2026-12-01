@@ -5,6 +5,7 @@ nothing) and its UI is driven by the host's stream: every GAME_MSG is handed
 to the local UI exactly as if the local simulation had produced it. UI
 commands are forwarded to the host by sync.commands.
 """
+import build_buy
 import omega
 import services
 import sims4.commands
@@ -26,6 +27,15 @@ def install():
         if state.guest_frozen:
             return None  # the host simulates; we only render its stream
         return original(self, time_slice=time_slice)
+
+    if hasattr(build_buy, "c_api_modify_household_funds"):
+        @wrap(build_buy, "c_api_modify_household_funds")
+        def _modify_funds(original, amount, household_id, reason, zone_id):
+            # Host is authoritative for household funds; guest's frozen local funds
+            # may lag behind and must never reject replicated Build/Buy ops.
+            if state.guest_active:
+                return True
+            return original(amount, household_id, reason, zone_id)
 
 
 def _local_client():

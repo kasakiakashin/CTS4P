@@ -156,7 +156,10 @@ ViewModel gather() {
     vm.messages = build::stats();
     vm.python = bridge::status();
     vm.selftest = net::SelfTest::instance().report();
+    vm.connection_mode = config().connection_mode;
+    vm.direct_port = config().direct_port;
     vm.signaling_url = config().signaling_url;
+    vm.ice_servers = config().ice_servers;
     vm.game_version = diag::cached()->game_version;
     vm.auto_sync_save = config().auto_sync_save;
     if (vm.session.mode != net::SessionMode::Idle) vm.library = library_cached();

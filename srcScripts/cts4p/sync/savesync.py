@@ -36,6 +36,8 @@ _pause_started = None
 _pause_request = None   # our own clock request (UI_MODAL, like Build mode's pause)
 _background_due = False  # host saved: refresh the guests' copy when idle
 _own_save = False        # True while cts4p itself is saving into the sync slot
+_own_save_since = None   # monotonic time _own_save was set (watchdog: the save may never run)
+_queued_sync = None      # {"target": str, "background": bool, "only": list|None} queued while _own_save is True
 
 
 def slot_path():
@@ -71,9 +73,10 @@ def _unpause():
 
 def reset():
     """Session ended or changed role: forget pending sends and release our pause."""
-    global _pending, _background_due
+    global _pending, _background_due, _queued_sync
     _pending = None
     _background_due = False
+    _queued_sync = None
     if _pause_started is not None:
         _unpause()
         log.info("clock released (session ended)")
@@ -88,6 +91,15 @@ def release_pause_if_synced(force=False):
         return
     _unpause()
     log.info("clock released ({})", "timeout" if waiting else "all guests synced")
+
+
+def release_pause_by_host():
+    """The host pressed play/unpause: never keep them frozen waiting for a guest."""
+    if _pause_started is None:
+        return False
+    _unpause()
+    log.info("clock released (host unpaused)")
+    return True
 
 
 def install():
@@ -124,7 +136,7 @@ def set_auto_sync(enabled):
 
 def save_and_send(target="", background=False, only=None):
     """Starts a save into the sync slot; the file is sent once it is written."""
-    global _own_save
+    global _own_save, _own_save_since, _pending, _queued_sync
     if not saves_dir:
         log.warn("save sync: saves folder unknown (native hello not received)")
         return False
@@ -132,6 +144,24 @@ def save_and_send(target="", background=False, only=None):
     if zone is None or not zone.is_zone_running:
         log.info("save sync deferred: host is not in a lot yet")
         return False
+    if _own_save:
+        # Never run two save_gen tasks concurrently: the second would capture SYNC_SLOT_ID
+        # as the player's original slot and clobber _pending. Coalesce into one follow-up save.
+        if _queued_sync is None:
+            _queued_sync = {"target": target, "background": background, "only": only}
+        else:
+            if not background:
+                _queued_sync["background"] = False
+            if target != _queued_sync["target"] or not target:
+                _queued_sync["target"] = ""
+                _queued_sync["only"] = None
+        if not background:
+            pause_for_sync()
+        log.info("save sync queued (another sync save is in progress)")
+        return True
+    _own_save = True
+    _own_save_since = time.monotonic()
+    _pending = None
     if background:
         generation = state.save_generation
     else:
@@ -148,7 +178,6 @@ def save_and_send(target="", background=False, only=None):
 
     def save_gen(timeline):
         global _pending, _own_save
-        _own_save = True
         # The game writes slot_id/slot_name into its *live* save-slot record while saving.
         # Restore them afterwards so the player's own "Save" keeps going to their own slot.
         slot = persistence.get_save_slot_proto_buff()
@@ -171,7 +200,13 @@ def save_and_send(target="", background=False, only=None):
         _pending = {"generation": generation, "target": target, "since": started, "size": -1, "stable_at": None,
                     "background": background, "only": only, "started_mono": time.monotonic()}
 
-    persistence.save_using(save_gen)
+    try:
+        persistence.save_using(save_gen)
+    except Exception:
+        _own_save = False
+        if not background:
+            release_pause_if_synced(force=True)
+        raise
     if not background:
         log.notice("Salvando o jogo para sincronizar os convidados...")
     log.info("save sync #{} started (slot {:08x}{})", generation, SYNC_SLOT_ID, ", background" if background else "")
@@ -180,13 +215,26 @@ def save_and_send(target="", background=False, only=None):
 
 def tick():
     """Called every game tick: sends the save once the file is fully written."""
-    global _pending, _background_due
+    global _pending, _background_due, _queued_sync, _own_save, _own_save_since
     release_pause_if_synced()
+    stuck = _own_save_since is not None and time.monotonic() - _own_save_since > PENDING_TIMEOUT_SECONDS
+    if _own_save and _pending is None and stuck:
+        # save_using() tears down any previous save timeline: if the player (or the game)
+        # saved before our generator ran, its finally never executes and _own_save would
+        # stay True forever, queueing every later sync.
+        log.warn("save sync: our save never ran (replaced by another save?); giving up")
+        _own_save = False
+        _own_save_since = None
+        release_pause_if_synced(force=True)
     if _pending is not None and time.monotonic() - _pending["started_mono"] > PENDING_TIMEOUT_SECONDS:
         log.warn("save sync #{}: file never settled; giving up", _pending["generation"])
         _pending = None
         release_pause_if_synced(force=True)
     if _pending is None:
+        if _queued_sync is not None and not _own_save:
+            queued, _queued_sync = _queued_sync, None
+            save_and_send(queued["target"], background=queued["background"], only=queued["only"])
+            return
         if _background_due and not _own_save and _pause_started is None:
             _background_due = False
             synced = [g.peer_id for g in state.guests.values() if g.synced]

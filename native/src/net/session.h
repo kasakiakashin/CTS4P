@@ -1,12 +1,16 @@
 #pragma once
-// Room session: hosting or joining a "CTS-XXXX" room.
+// Room session supporting three connection modes:
+//   1) Direct TCP (Radmin VPN / Tailscale / ZeroTier / Hamachi / LAN / IP:Port)
+//   2) Serverless P2P WebRTC (copy-paste Offer/Answer codes - no server, no VPN)
+//   3) Signaling Room ("CTS-XXXX" via Cloudflare Worker or Python signaling server)
 //
-// Topology is a star: every guest has one PeerLink to the host; the host
-// relays chat (and, in later phases, game state) between guests.
-// Public methods are thread-safe and non-blocking; the overlay calls them
-// from the render thread and reads state through snapshot().
+// Topology is always a star: every guest has one PeerLink to the host; the host
+// relays chat, build ops, and game state. Public methods are thread-safe and
+// non-blocking; the overlay calls them from the render thread and reads state
+// through snapshot().
 
 #include <chrono>
+#include <cstdint>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -15,6 +19,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "net/local_ips.h"
 #include "net/peer_link.h"
 #include "net/signaling.h"
 #include "sync/manifest.h"
@@ -26,6 +31,7 @@ struct Configuration;
 namespace cts4p::net {
 
 enum class SessionMode { Idle, Hosting, Joining };
+enum class ConnectionKind { Direct, P2PManual, Signaling };
 
 struct ChatLine {
     std::string from;
@@ -47,10 +53,16 @@ struct PeerCompat {
 
 struct SessionSnapshot {
     SessionMode mode = SessionMode::Idle;
+    ConnectionKind kind = ConnectionKind::Direct;
     std::string room;
     std::string status;  // human readable, pt-BR
     std::string error;
     bool signaling_open = false;
+    uint16_t direct_port = 7777;
+    std::vector<LocalAddress> local_addresses;
+    std::string p2p_local_code;  // generated CTS4P-O1-... or CTS4P-A1-...
+    bool p2p_gathering = false;
+    bool p2p_waiting_answer = false;
     std::string local_name;
     std::vector<PeerInfo> peers;      // direct links (host: all guests, guest: the host)
     std::vector<RosterEntry> roster;  // full room as last reported by the host
@@ -65,8 +77,21 @@ public:
     // Must be called once before anything else (bootstrap does it).
     void init(std::string local_name, std::string game_version);
 
+    // Mode 1: Direct TCP (Radmin VPN / Tailscale / ZeroTier / Hamachi / LAN / IP:Port)
+    bool host_direct(uint16_t port);
+    bool join_direct(const std::string& address);
+    void refresh_local_addresses();
+
+    // Mode 2: Serverless P2P WebRTC (copy-paste Offer/Answer codes)
+    void host_p2p_manual();
+    void p2p_new_invite();
+    bool p2p_accept_answer(const std::string& answer_code);
+    bool join_p2p_manual(const std::string& offer_code);
+
+    // Mode 3: Signaling server ("CTS-XXXX" rooms)
     void host();
     void join(const std::string& room_code);
+
     void leave(const std::string& reason = "saiu da sala");
     void send_chat(const std::string& text);
 
@@ -94,16 +119,20 @@ private:
     void on_signal_closed(uint64_t generation, const std::string& reason);
     void on_link_state(const std::string& id, LinkState s);
     void on_link_message(const std::string& id, const Message& m);
+    void on_p2p_gathered(uint64_t generation, const std::string& id, const std::string& type, const std::string& sdp);
     std::shared_ptr<PeerLink> make_link(const std::string& remote_id, bool offerer);
+    void accept_loop(uint64_t generation, uintptr_t listen_sock);
+    void close_listener_locked(uintptr_t& out_sock, std::thread& out_thread);
     void tick_loop(std::stop_token stop);
     void add_chat(ChatLine line);
-    void reset_locked(SessionMode mode, std::string room);
+    void reset_locked(SessionMode mode, ConnectionKind kind, std::string room);
     void send_manifest(const std::shared_ptr<PeerLink>& link);
     void on_manifest(const std::shared_ptr<PeerLink>& link, const Message& m);
     void post_session_event();
 
     mutable std::mutex mutex_;
     SessionMode mode_ = SessionMode::Idle;
+    ConnectionKind kind_ = ConnectionKind::Direct;
     std::string room_;
     std::string status_ = "Desconectado";
     std::string error_;
@@ -111,6 +140,19 @@ private:
     std::string host_signal_id_;
     std::string local_name_;
     std::string game_version_;
+    uint16_t direct_port_ = 7777;
+    std::vector<LocalAddress> local_addresses_;
+    uintptr_t listen_sock_ = ~uintptr_t{0};
+    std::thread accept_thread_;
+    uint64_t next_peer_num_ = 1;
+
+    // Serverless P2P copy-paste state
+    std::string pending_p2p_id_;
+    std::string p2p_local_code_;
+    bool p2p_gathering_ = false;
+    bool p2p_waiting_answer_ = false;
+    std::chrono::steady_clock::time_point p2p_gather_started_{};
+
     int host_retries_ = 0;
     uint64_t generation_ = 0;  // invalidates callbacks from a previous connection
     std::unordered_map<std::string, std::shared_ptr<PeerLink>> links_;

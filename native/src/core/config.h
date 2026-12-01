@@ -2,6 +2,7 @@
 // Runtime configuration, persisted as <mod dir>/config.json.
 // Missing keys fall back to defaults; unknown keys are preserved on save.
 
+#include <cstdint>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -9,10 +10,17 @@
 namespace cts4p {
 
 struct Config {
+    // Preferred connection tab in the overlay: "direct" (Radmin/VPN/LAN), "p2p" (serverless copy-paste), "signaling" (CTS-XXXX).
+    std::string connection_mode = "direct";
+    // Default TCP port for Direct / VPN hosting.
+    uint16_t direct_port = 7777;
+    // Last IP:Port used to connect in Direct / VPN mode.
+    std::string last_direct_address;
     // WebSocket URL of the signaling server (Cloudflare Worker or signaling/python/server.py).
     std::string signaling_url = "ws://127.0.0.1:8787/ws";
     // ICE servers in libdatachannel URL form: "stun:host:port" or "turn:user:pass@host:port".
-    std::vector<std::string> ice_servers = {"stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"};
+    std::vector<std::string> ice_servers = {"stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302",
+                                            "stun:stun.cloudflare.com:3478"};
     std::string nickname;          // empty -> Windows user name
     int overlay_key = 0x2D;        // VK_INSERT
     int max_peers = 7;             // guests per room (host excluded)

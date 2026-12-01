@@ -35,6 +35,7 @@ class GuestInfo:
         self.in_world = False
         self.synced = False           # loaded our latest save and got a virtual client
         self.game_msgs_sent = 0
+        self.pause_requests = []      # (request, source, handle) this guest pushed on our clock
 
     def __repr__(self):
         return "<Guest {} {}>".format(self.name, self.peer_id)

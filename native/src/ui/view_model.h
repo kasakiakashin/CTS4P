@@ -25,7 +25,10 @@ struct ViewModel {
     std::vector<build::MessageStat> messages;
     bridge::Status python;
     net::TestReport selftest;
+    std::string connection_mode;
+    uint16_t direct_port = 7777;
     std::string signaling_url;
+    std::vector<std::string> ice_servers;
     std::string game_version;
     bool auto_sync_save = true;
     std::vector<sync::tray::Household> library;  // households in the Library, newest first

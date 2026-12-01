@@ -97,6 +97,32 @@ CTS4P_API int32_t cts4p_session_join(const char* code) {
     return 1;
 }
 
+CTS4P_API int32_t cts4p_session_host_direct(uint16_t port) {
+    if (!app::started()) return 0;
+    return net::Session::instance().host_direct(port) ? 1 : 0;
+}
+
+CTS4P_API int32_t cts4p_session_join_direct(const char* address) {
+    if (!app::started() || address == nullptr) return 0;
+    return net::Session::instance().join_direct(address) ? 1 : 0;
+}
+
+CTS4P_API int32_t cts4p_session_host_p2p() {
+    if (!app::started()) return 0;
+    net::Session::instance().host_p2p_manual();
+    return 1;
+}
+
+CTS4P_API int32_t cts4p_session_join_p2p(const char* offer_code) {
+    if (!app::started() || offer_code == nullptr) return 0;
+    return net::Session::instance().join_p2p_manual(offer_code) ? 1 : 0;
+}
+
+CTS4P_API int32_t cts4p_session_p2p_answer(const char* answer_code) {
+    if (!app::started() || answer_code == nullptr) return 0;
+    return net::Session::instance().p2p_accept_answer(answer_code) ? 1 : 0;
+}
+
 CTS4P_API int32_t cts4p_session_leave() {
     net::Session::instance().leave();
     return 1;

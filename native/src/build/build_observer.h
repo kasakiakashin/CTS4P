@@ -57,6 +57,9 @@ bool replay_last_local();                                     // single-PC test:
 void set_replication(bool enabled);
 // Python opens the gate only while both games show the same lot (see sync/lot_hash.py).
 void set_gate(bool open);
+// This player is in Build Mode. Remote ops are only applied then: in Live Mode the game has no
+// build session for this user and some ops (rooms) crash inside the game's own code.
+void set_local_build_mode(bool on);
 
 struct Status {
     bool installed = false;

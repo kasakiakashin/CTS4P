@@ -59,6 +59,8 @@ add_library(cts4p_winmm SHARED
   src/diag/diagnostics.cpp
   src/hook/hooks.cpp
   src/ipc/ipc_api.cpp
+  src/net/local_ips.cpp
+  src/net/p2p_code.cpp
   src/net/peer_link.cpp
   src/net/protocol.cpp
   src/net/room_code.cpp
@@ -75,7 +77,7 @@ set_target_properties(cts4p_winmm PROPERTIES OUTPUT_NAME winmm)
 target_include_directories(cts4p_winmm PRIVATE src)
 target_link_libraries(cts4p_winmm PRIVATE
   minhook::minhook imgui::imgui ${CTS4P_RTC} nlohmann_json::nlohmann_json ${CTS4P_ZSTD}
-  d3d11 dxgi shell32 ole32 advapi32 user32 crypt32)
+  d3d11 dxgi shell32 ole32 advapi32 user32 crypt32 ws2_32 iphlpapi)
 # Keep PDBs for crash analysis without shipping debug code.
 target_compile_options(cts4p_winmm PRIVATE $<$<AND:$<CONFIG:Release>,$<COMPILE_LANGUAGE:CXX>>:/Zi>)
 target_link_options(cts4p_winmm PRIVATE $<$<CONFIG:Release>:/DEBUG:FULL>)

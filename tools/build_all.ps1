@@ -93,6 +93,28 @@ if (-not $SkipTests) {
         New-Item -ItemType Directory -Force -Path $scratch | Out-Null
         Run 'ponte Python no Python 3.7 do jogo (a partir do .ts4script)' $py37 @("`"$GameBin`"", "`"$BaseZip`"", "`"$ts4script`"", "`"$Root\tests\python\test_game_python.py`"", "`"$Release\winmm.dll`"", "`"$scratch`"") | Out-Null
 
+        # Direct TCP (Radmin/VPN/LAN) 2-process test: needs no external server.
+        $dLog = Join-Path $env:TEMP 'cts4p_direct_test'
+        $dh = Start-Process (Join-Path $Release 'test_net.exe') -ArgumentList @('directhost', '17777') -PassThru -NoNewWindow -RedirectStandardOutput "$dLog.host.log"
+        $null = $dh.Handle
+        $dj = Start-Process (Join-Path $Release 'test_net.exe') -ArgumentList @('directjoin', '127.0.0.1:17777') -PassThru -NoNewWindow -RedirectStandardOutput "$dLog.join.log"
+        $null = $dj.Handle
+        if (-not ($dh.WaitForExit(60000) -and $dj.WaitForExit(60000))) { $dh.Kill(); $dj.Kill(); Die 'conexão direta TCP: tempo esgotado' }
+        if ($dh.ExitCode -ne 0 -or $dj.ExitCode -ne 0) { Get-Content "$dLog.host.log", "$dLog.join.log"; Die 'conexão direta TCP falhou' }
+        Pass 'conexão direta TCP entre 2 processos (modo Radmin/VPN/LAN)'
+
+        # Serverless P2P (copy-paste Offer/Answer) 2-process test: needs no signaling server.
+        $p2pOffer = Join-Path $env:TEMP 'cts4p_p2p_offer.txt'
+        $p2pAnswer = Join-Path $env:TEMP 'cts4p_p2p_answer.txt'
+        Remove-Item $p2pOffer, $p2pAnswer -ErrorAction SilentlyContinue
+        $ph = Start-Process (Join-Path $Release 'test_net.exe') -ArgumentList @('p2phost', "`"$p2pOffer`"", "`"$p2pAnswer`"") -PassThru -NoNewWindow -RedirectStandardOutput "$p2pOffer.host.log"
+        $null = $ph.Handle
+        $pj = Start-Process (Join-Path $Release 'test_net.exe') -ArgumentList @('p2pjoin', "`"$p2pOffer`"", "`"$p2pAnswer`"") -PassThru -NoNewWindow -RedirectStandardOutput "$p2pOffer.join.log"
+        $null = $pj.Handle
+        if (-not ($ph.WaitForExit(90000) -and $pj.WaitForExit(90000))) { $ph.Kill(); $pj.Kill(); Die 'P2P direto sem servidor: tempo esgotado' }
+        if ($ph.ExitCode -ne 0 -or $pj.ExitCode -ne 0) { Get-Content "$p2pOffer.host.log", "$p2pOffer.join.log"; Die 'P2P direto sem servidor falhou' }
+        Pass 'P2P direto sem servidor (convite/resposta) entre 2 processos'
+
         if ($FullTests) {
             $python = (Get-Command python -ErrorAction SilentlyContinue).Source
             if (-not $python) { Die '-FullTests precisa de Python 3 no PATH (servidor de sinalização local).' }

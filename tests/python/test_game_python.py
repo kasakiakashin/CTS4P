@@ -113,6 +113,71 @@ br = status.get("bridge", {})
 check(br.get("python_attached") is True and br.get("python_version", "").startswith("3.7"), "native sees the Python side attached (python {})".format(br.get("python_version")))
 check(bridge.send_net(messages.COMMAND, b"{}"), "net_send frame accepted with no session (dropped natively)")
 
+# ------------------------------------------------------------------ regression: commands._decorator_kwargs (no UnboundLocalError)
+import types  # noqa: E402
+_fake_sims4 = types.ModuleType("sims4")
+_fake_cmds = types.ModuleType("sims4.commands")
+_fake_common = types.ModuleType("sims4.common")
+_fake_cmds.CommandType = type("CommandType", (), {"Live": 1, "Automation": 2})
+_fake_cmds.CommandRestrictionFlags = type("CommandRestrictionFlags", (), {"UNRESTRICTED": 0, "RESTRICT_SAVE_UNLOCKED": 4})
+_fake_common.Pack = type("Pack", (), {"EP01": 10})
+_fake_sims4.commands = _fake_cmds
+_fake_sims4.common = _fake_common
+sys.modules["sims4"] = _fake_sims4
+sys.modules["sims4.commands"] = _fake_cmds
+sys.modules["sims4.common"] = _fake_common
+sys.modules["cts4p.sync.routing"] = types.ModuleType("cts4p.sync.routing")
+from cts4p.sync import commands as _sync_commands  # noqa: E402
+_kw_plain = _sync_commands._decorator_kwargs({})
+_kw_full = _sync_commands._decorator_kwargs({"command_restrictions": ["RESTRICT_SAVE_UNLOCKED"], "pack": "EP01"})
+check(_kw_plain == {"command_type": 1}, "commands._decorator_kwargs works without UnboundLocalError")
+check(_kw_full.get("command_restrictions") == 4 and _kw_full.get("pack") == 10, "commands._decorator_kwargs preserves restrictions and pack")
+
+# ------------------------------------------------------------------ regression: guest pauses never freeze the host
+class _FakeClock:
+    def __init__(self):
+        self.requests = []
+        self.clock_speed = 1
+
+    def _update(self):
+        self.clock_speed = 0 if self.requests else 1
+
+    def push_speed(self, speed, source=2, reason="", immediate=False):
+        req = object()
+        self.requests.append(req)
+        self._update()
+        return req
+
+    def remove_request(self, request, source=2, reason="", immediate=False):
+        if request in self.requests:
+            self.requests.remove(request)
+        self._update()
+
+
+_fake_clock = _FakeClock()
+_fake_services = types.ModuleType("services")
+_fake_services.game_clock_service = lambda: _fake_clock
+_fake_clock_mod = types.ModuleType("clock")
+_fake_clock_mod.ClockSpeedMode = type("ClockSpeedMode", (), {"PAUSED": 0, "NORMAL": 1})
+_fake_clock_mod.GameSpeedChangeSource = type("GameSpeedChangeSource", (), {"UI_MODAL": 1, "GAMEPLAY": 2})
+sys.modules["services"] = _fake_services
+sys.modules["clock"] = _fake_clock_mod
+from cts4p.sync import guest_clock as _gc  # noqa: E402
+from cts4p.sync.state import GuestInfo as _GuestInfo  # noqa: E402
+_g = _GuestInfo("p1", "ana")
+_gc.handle(_g, "clock.request_pause", ["Layout Manager Set Modal Visible"])
+_gc.handle(_g, "clock.request_pause", ["From Command"])
+check(_fake_clock.clock_speed == 0 and len(_g.pause_requests) == 2, "guest pauses are pushed and tracked per guest")
+_gc.handle(_g, "clock.unrequest_pause", ["Layout Manager Set Modal Visible"])
+check(len(_g.pause_requests) == 1 and _fake_clock.clock_speed == 0, "guest unpause removes only its own matching pause")
+_gc.handle(_g, "clock.request_pause", ["Layout Manager Set Modal Visible"])
+_gc.release_all(_g, "left")
+check(_fake_clock.clock_speed == 1 and not _g.pause_requests, "guest leaving/resync drops all its pauses (host not frozen)")
+_gc.handle(_g, "clock.request_pause", ["Layout Manager Set Modal Visible"])
+check(_gc.handle(_g, "clock.setspeed", ["one"]) is False and _fake_clock.clock_speed == 1, "guest picking a speed drops its pauses")
+check(not _gc.is_unpause("clock.unrequest_pause", ["Dialog Manager Set Dialog Visible"]), "auto unpause on dialog close is not a deliberate play")
+check(_gc.is_unpause("clock.setspeed", ["two"]) and not _gc.is_unpause("clock.setspeed", ["zero"]), "speed buttons recognized as play/pause")
+
 print("test_game_python: {} ({} failure{})".format("FAILED" if failures else "PASSED", len(failures), "" if len(failures) == 1 else "s"))
 sys.stdout.flush()
 raise SystemExit(1 if failures else 0)

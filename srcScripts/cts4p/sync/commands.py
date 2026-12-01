@@ -18,11 +18,12 @@ this table, with the game's own argument parser.
 import importlib
 
 import sims4.commands
+import sims4.common
 
 from cts4p import log
 from cts4p.native.bridge import bridge
 from cts4p.net import messages
-from cts4p.sync import presence, routing
+from cts4p.sync import guest_clock, presence, routing
 from cts4p.sync.command_table import FORWARDED_COMMANDS
 from cts4p.sync.state import state
 
@@ -44,8 +45,9 @@ def _decorator_kwargs(opts):
             value |= getattr(sims4.commands.CommandRestrictionFlags, flag)
         kwargs["command_restrictions"] = value
     if opts.get("pack"):
-        import sims4.common
-        kwargs["pack"] = getattr(sims4.common.Pack, opts["pack"])
+        pack = getattr(sims4.common.Pack, opts["pack"], None)
+        if pack is not None:
+            kwargs["pack"] = pack
     if opts.get("console_type"):
         kwargs["console_type"] = getattr(sims4.commands.CommandType, opts["console_type"])
     return kwargs
@@ -75,6 +77,15 @@ def _make_forwarder(name, invoker):
             return True
         if state.is_host and state.guests:
             presence.on_pick(state.local_name or "host", name, args)
+            if guest_clock.is_unpause(name, args):
+                # The host wants to play: nothing a guest left behind may keep them frozen.
+                released = sum(guest_clock.release_all(g, "host despausou") for g in list(state.guests.values()))
+                from cts4p.sync import savesync  # needs game modules: import on use
+                if savesync.release_pause_by_host():
+                    released += 1
+                    log.notice("Relógio liberado pelo host (convidados ainda podem estar carregando).")
+                if name == guest_clock.TOGGLE_CMD and released and guest_clock.is_running():
+                    return True  # already running: the game's toggle would pause it again
         return invoker(*args, _session_id=_session_id, **kwargs)
 
     forward.__name__ = "cts4p_forward ({})".format(name)
@@ -139,6 +150,12 @@ def execute_for_guest(guest, payload):
         log.warn("guest {} sent malformed args for {}", guest.name, name)
         return
     presence.on_pick(guest.name, name, args)
+    try:
+        if guest_clock.handle(guest, name, args):
+            return
+    except Exception:
+        log.exception("clock command {} from {} failed", name, guest.name)
+        return
     with routing.routed_to(guest):
         try:
             invoker(*args, _session_id=guest.vclient.id)

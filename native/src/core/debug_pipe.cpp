@@ -27,6 +27,16 @@ std::string handle(const std::string& cmd) {
         net::Session::instance().join(cmd.substr(5));
         return R"({"ok":true})";
     }
+    if (cmd == "host_direct" || cmd.rfind("host_direct ", 0) == 0) {
+        uint16_t port = 7777;
+        if (cmd.size() > 12) port = static_cast<uint16_t>(std::atoi(cmd.substr(12).c_str()));
+        const bool ok = net::Session::instance().host_direct(port);
+        return ok ? R"({"ok":true})" : R"({"ok":false})";
+    }
+    if (cmd.rfind("join_direct ", 0) == 0) {
+        const bool ok = net::Session::instance().join_direct(cmd.substr(12));
+        return ok ? R"({"ok":true})" : R"({"ok":false})";
+    }
     if (cmd == "leave") {
         net::Session::instance().leave("debug pipe");
         return R"({"ok":true})";

@@ -113,6 +113,8 @@ void handle_request(const json& req) {
         build::set_presence(std::move(p));
     } else if (op == "build_gate") {
         build::set_gate(req.value("open", false));
+    } else if (op == "build_mode") {
+        build::set_local_build_mode(req.value("on", false));
     } else if (op == "lot_hash") {
         build::set_lot_hash({req.value("local", ""), req.value("summary", ""), req.value("last_heal", ""), -1});
     } else if (op == "status") {

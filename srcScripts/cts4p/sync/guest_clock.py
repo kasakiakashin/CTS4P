@@ -30,6 +30,27 @@ SPEED_CMDS = ("clock.setspeed", "clock.setspeed_internal")
 _MODAL_HANDLES = ("Layout Manager Set Modal Visible", "Dialog Manager Set Dialog Visible")
 _PAUSED_SPEEDS = ("zero", "paused", "0")
 
+# Host menu/dialog pauses we skipped while players were connected. Their matching unpause must be
+# skipped too: the game's unpause pops the LAST paused UI_MODAL request, whoever pushed it (Build
+# Mode's pause, the save-sync pause...), so an unmatched one would release someone else's pause.
+_host_skipped_modal = {}
+
+
+def host_skip_modal_pause(handle):
+    _host_skipped_modal[handle] = _host_skipped_modal.get(handle, 0) + 1
+
+
+def host_consume_modal_unpause(handle):
+    """True if this unpause matches a pause we skipped (so it must be skipped as well)."""
+    n = _host_skipped_modal.get(handle, 0)
+    if n <= 0:
+        return False
+    if n == 1:
+        del _host_skipped_modal[handle]
+    else:
+        _host_skipped_modal[handle] = n - 1
+    return True
+
 
 def _source(handle):
     _, source = _clock_enums()

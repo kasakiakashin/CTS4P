@@ -268,6 +268,7 @@ void record_remote(const std::vector<uint8_t>& frame, bool ok, uint64_t result, 
 }
 
 size_t run_replays() {
+    if (GetCurrentThreadId() != g_dispatch_thread.load()) return 0;  // g_ctx belongs to that thread
     if (!g_ctx.valid || GetCurrentThreadId() != g_ctx.thread) return 0;
     if (g_replay_disabled) return 0;
     if (!g_local_in_bb) {

@@ -80,6 +80,8 @@ def _install_zone_hooks():
     def _ready(original, self):
         result = original(self)
         commands.install()  # all game modules are imported by now
+        bridge.request({"op": "build_mode", "on": False})  # every lot starts in Live Mode
+        lot_hash.set_ops_waiting(False)
         session.pump()      # apply any role change that arrived during loading
         if state.is_host:
             host.on_zone_ready()

@@ -3,7 +3,7 @@
 Mod que deixa dois ou mais jogadores no **mesmo mundo do The Sims 4**: cada um controla os próprios Sims, o host simula e o convidado vê tudo em tempo real. Suporta **3 modos de conexão** direto pelo painel dentro do jogo (tecla `INSERT`):
 
 1. **Direto / VPN (Radmin VPN, Tailscale, ZeroTier, Hamachi ou LAN):** conexão TCP direta por `IP:Porta`, sem servidor externo. O CTS4P detecta e rotula automaticamente seus IPs de VPN e rede local com botão de copiar.
-2. **P2P Direto (sem VPN e sem servidor):** conexão WebRTC P2P com códigos de convite/resposta (`CTS4P-O1-...` / `CTS4P-A1-...`) para colar no Discord/WhatsApp.
+2. **P2P Direto (sem VPN e sem servidor):** conexão WebRTC P2P com códigos de convite/resposta (`CTS4P-O2-...` / `CTS4P-A2-...`) para colar no Discord/WhatsApp.
 3. **Sala `CTS-XXXX` (WebRTC + sinalização):** código curto via Cloudflare Worker gratuito ou servidor Python local.
 
 Feito sobre o antigo [ts4multiplayer](https://github.com/dptetc/ts4mp) (Python, 2019) e reescrito para a versão atual do jogo (**1.129.39.1030**, 64-bit, DX11, Python 3.7).
@@ -40,18 +40,26 @@ Detalhes: [docs/FASE1_RELATORIO.md](docs/FASE1_RELATORIO.md) (engenharia reversa
 
 ## Status
 
+Validado em dezembro de 2026 com dois PCs reais, jogo 1.130.60.
+
 | Recurso | Estado |
 |---|---|
 | Proxy `winmm.dll`, overlay DX11 (INSERT), loopback 127.0.0.1 | ✅ validado no jogo real |
-| Salas P2P (WebRTC, código `CTS-XXXX`), ping, sinalização com TLS verificado | ✅ validado (jogo real ↔ convidado de teste) |
-| Comparação de DLCs/mods entre os jogadores | ✅ validado no jogo real |
-| Envio do save do host (zstd, hash, backup, gravação atômica) | ✅ validado no jogo real (jogo como convidado) |
-| **Criar juntos**: cada um cria o seu Sim e envia a família da Biblioteca para os outros |  ✅ validado no jogo real (envio e recebimento) |
+| **P2P Direto** sem VPN e sem servidor (códigos de convite/resposta) | ✅ validado entre 2 PCs |
+| Códigos P2P curtos (v2, ~230 caracteres em vez de ~680) | ✅ testado entre 2 processos; falta confirmar entre 2 PCs |
+| **Conexão Direta** TCP (Radmin/VPN/LAN) | ✅ validado entre 2 PCs (Radmin) |
+| Salas com código `CTS-XXXX` pelo servidor de sinalização (TLS verificado) | ✅ validado (jogo real ↔ convidado de teste) |
+| Comparação de versão, DLCs e mods entre os jogadores | ✅ validado entre 2 PCs (detecta versão diferente do mod) |
+| Envio do save do host (zstd, hash, backup, gravação atômica) | ✅ validado entre 2 PCs |
+| **Criar juntos**: cada um cria o seu Sim e envia a família da Biblioteca para os outros | ✅ validado no jogo real (envio e recebimento) |
 | Sincronização automática do save quando o host salva | ⚠ implementado, falta testar com 2 jogadores |
-| Hook do Modo Construção (AOB + validação + RTTI) | ✅ validado no jogo real |
-| Reaplicar uma operação de construção (parede) pelo caminho do CTS4P | ✅ validado no jogo real (teste local) |
-| Espelho de gameplay, cliente virtual, comandos do convidado, relógio, dinheiro | ⚠ implementado, falta testar dentro de um lote com 2 jogadores |
-| Replicação de construção entre PCs + portão + Lot State Hash | ⚠ caminho de rede testado; falta testar em 2 PCs |
+| Espelho de gameplay, cliente virtual, comandos do convidado | ✅ validado em um lote com 2 PCs |
+| Relógio compartilhado: menus e diálogos não pausam os dois; pausa de cada um rastreada | ⚠ reescrito depois do teste (corrige o host travado em pausa); retestar com 2 PCs |
+| Hook do Modo Construção (AOB + validação + RTTI) | ✅ validado no jogo real (1.129 e 1.130) |
+| **Construção compartilhada**: paredes, cômodos e objetos | ✅ validado entre 2 PCs, nos dois sentidos |
+| Construção recebida enquanto o outro está no Modo Vivo | ⚠ fica na fila e aparece quando ele abre o Modo Construção (aplicar no Modo Vivo derrubava o jogo) |
+| Apagar parede, escada, piso, pintura | ⚠ usam a mesma mensagem da construção; falta testar |
+| Lot State Hash + correção automática do lote | ⚠ implementado (corrige após 3 diferenças seguidas, no máximo a cada 5 min); falta testar |
 | CAS do convidado | ⚠ experimental |
 | Ctrl+Z / Ctrl+Y | ❌ usam outra mensagem (`SendBuildBuyEvent`); por ora o Lot State Hash corrige |
 | Ghost Cursor 3D | ❌ por ora só coordenadas no painel |
@@ -74,8 +82,8 @@ Abra o painel com `INSERT` > aba **Sala** e escolha o modo de conexão:
   1. **Host:** entre no lote > escolha a porta (padrão `7777`) > **Abrir servidor** > copie seu IP do Radmin/VPN/LAN mostrado no painel.
   2. **Convidado:** cole o `IP:Porta` > **Conectar**.
 * **P2P Direto (sem VPN e sem servidor):**
-  1. **Host:** clique em **Criar convite P2P**, copie o código `CTS4P-O1-...` e mande no Discord/WhatsApp.
-  2. **Convidado:** cole o convite, clique em **Gerar resposta**, copie o `CTS4P-A1-...` e mande de volta.
+  1. **Host:** clique em **Criar convite P2P**, copie o código `CTS4P-O2-...` e mande no Discord/WhatsApp.
+  2. **Convidado:** cole o convite, clique em **Gerar resposta**, copie o `CTS4P-A2-...` e mande de volta.
   3. **Host:** cole a resposta e clique em **Confirmar**.
 * **Sala `CTS-XXXX` (com servidor de sinalização):**
   1. Publique o Worker gratuito (`cd signaling\cloudflare && npx wrangler login && npx wrangler deploy`) ou rode `python signaling\python\server.py`.

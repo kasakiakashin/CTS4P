@@ -1,6 +1,6 @@
 {
   "name": "cts4p-native",
-  "version-string": "0.5.0",
+  "version-string": "0.6.0",
   "description": "cts4p native core: winmm proxy, DX11 overlay, WebRTC P2P",
   "dependencies": [
     "minhook",

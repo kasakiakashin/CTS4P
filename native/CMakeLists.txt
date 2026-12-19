@@ -4,7 +4,7 @@ cmake_minimum_required(VERSION 3.25)
 set(VCPKG_TARGET_TRIPLET "x64-windows-static" CACHE STRING "")
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
-project(cts4p_native VERSION 0.5.0 LANGUAGES C CXX)
+project(cts4p_native VERSION 0.6.0 LANGUAGES C CXX)
 
 if(NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "CTS4P native must be built with MSVC for x64 (The Sims 4 is 64-bit).")

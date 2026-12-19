@@ -3,7 +3,7 @@
 
 namespace cts4p {
 
-inline constexpr const char* kModVersion = "0.5.0";
+inline constexpr const char* kModVersion = "0.6.0";
 
 // Bump whenever the wire format of net/protocol.h changes incompatibly.
 inline constexpr unsigned kProtocolVersion = 1;

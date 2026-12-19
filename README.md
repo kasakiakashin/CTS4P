@@ -9,7 +9,7 @@ Mod que deixa dois ou mais jogadores no **mesmo mundo do The Sims 4**: cada um c
 
 Feito sobre o antigo [ts4multiplayer](https://github.com/dptetc/ts4mp) (Python, 2019) e reescrito para a versão atual do jogo (**1.129.39.1030**, 64-bit, DX11, Python 3.7).
 
-> **Estado:** em desenvolvimento ativo (0.5.0). Até a 0.4.x o projeto se chamava *ts4mp*; o instalador migra essa instalação sozinho. Veja a tabela de [Status](#status): algumas partes já foram validadas dentro do jogo, outras ainda não.
+> **Estado:** em desenvolvimento ativo (0.6.0). Até a 0.4.x o projeto se chamava *ts4mp*; o instalador migra essa instalação sozinho. Veja a tabela de [Status](#status): algumas partes já foram validadas dentro do jogo, outras ainda não.
 
 ---
 

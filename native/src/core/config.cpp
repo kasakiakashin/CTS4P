@@ -65,8 +65,9 @@ Config Config::load_or_create(const std::filesystem::path& file) {
     read_key(j, "show_welcome_toast", c.show_welcome_toast);
     read_key(j, "auto_sync_save", c.auto_sync_save);
     read_key(j, "debug_control", c.debug_control);
-    if (c.connection_mode != "direct" && c.connection_mode != "p2p" && c.connection_mode != "signaling")
-        c.connection_mode = "direct";
+    if (c.connection_mode != "direct" && c.connection_mode != "p2p" && c.connection_mode != "signaling" &&
+        c.connection_mode != "iroh")
+        c.connection_mode = "iroh";
     if (c.direct_port == 0) c.direct_port = 7777;
     if (c.max_peers < 1 || c.max_peers > 15) c.max_peers = 7;
     if (c.overlay_key <= 0 || c.overlay_key > 0xFE) c.overlay_key = 0x2D;

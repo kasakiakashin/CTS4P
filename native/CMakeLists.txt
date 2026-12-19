@@ -41,6 +41,25 @@ function(cts4p_strict target)
   target_link_options(${target} PRIVATE /WX $<$<CONFIG:Release>:/OPT:REF /OPT:ICF>)
 endfunction()
 
+# ---------------------------------------------------------------- iroh (Rust static lib)
+# P2P "quick invite": QUIC hole punching + public relay fallback, dial by public key.
+find_program(CARGO cargo HINTS "$ENV{USERPROFILE}/.cargo/bin" REQUIRED)
+set(CTS4P_IROH_DIR "${CMAKE_CURRENT_SOURCE_DIR}/iroh_link")
+set(CTS4P_IROH_TARGET_DIR "${CMAKE_BINARY_DIR}/iroh_target")
+set(CTS4P_IROH_LIB "${CTS4P_IROH_TARGET_DIR}/release/cts4p_iroh.lib")
+file(GLOB CTS4P_IROH_SOURCES CONFIGURE_DEPENDS "${CTS4P_IROH_DIR}/src/*.rs")
+add_custom_command(
+  OUTPUT "${CTS4P_IROH_LIB}"
+  COMMAND "${CARGO}" build --release --locked --manifest-path "${CTS4P_IROH_DIR}/Cargo.toml" --target-dir "${CTS4P_IROH_TARGET_DIR}"
+  WORKING_DIRECTORY "${CTS4P_IROH_DIR}"
+  DEPENDS ${CTS4P_IROH_SOURCES} "${CTS4P_IROH_DIR}/Cargo.toml" "${CTS4P_IROH_DIR}/Cargo.lock"
+  COMMENT "cargo build cts4p_iroh (iroh P2P)"
+  VERBATIM)
+add_custom_target(cts4p_iroh_build DEPENDS "${CTS4P_IROH_LIB}")
+add_library(cts4p_iroh STATIC IMPORTED)
+set_target_properties(cts4p_iroh PROPERTIES IMPORTED_LOCATION "${CTS4P_IROH_LIB}")
+add_dependencies(cts4p_iroh cts4p_iroh_build)
+
 # ---------------------------------------------------------------- winmm.dll proxy
 add_library(cts4p_winmm SHARED
   src/dllmain.cpp
@@ -77,6 +96,7 @@ set_target_properties(cts4p_winmm PROPERTIES OUTPUT_NAME winmm)
 target_include_directories(cts4p_winmm PRIVATE src)
 target_link_libraries(cts4p_winmm PRIVATE
   minhook::minhook imgui::imgui ${CTS4P_RTC} nlohmann_json::nlohmann_json ${CTS4P_ZSTD}
+  cts4p_iroh bcrypt ntdll userenv dbghelp synchronization legacy_stdio_definitions
   d3d11 dxgi shell32 ole32 advapi32 user32 crypt32 ws2_32 iphlpapi)
 # Keep PDBs for crash analysis without shipping debug code.
 target_compile_options(cts4p_winmm PRIVATE $<$<AND:$<CONFIG:Release>,$<COMPILE_LANGUAGE:CXX>>:/Zi>)

@@ -520,6 +520,54 @@ void run_p2p_join(const std::string& offer_file, const std::string& answer_file)
 
 }  // namespace
 
+// ---------------------------------------------------------------- Quick invite (iroh): one-way ticket, no server of ours
+void run_iroh_host(const std::string& ticket_file) {
+    test::Checker c;
+    start_runtime("irohhost", "ws://127.0.0.1:8787/ws");
+    fn<int32_t (*)()>("cts4p_session_host_iroh")();
+    const bool got = wait_until([](const json& s) { return !s["session"].value("p2p_local_code", "").empty(); }, 30s);
+    c.check(got, "iroh endpoint online and ticket generated");
+    if (!got) {
+        std::printf("  error: %s\n", status()["session"].value("error", "").c_str());
+        exit_with(c, "iroh host");
+    }
+    const std::string ticket = status()["session"].value("p2p_local_code", "");
+    c.check(ticket.rfind("CTS4P-I1-", 0) == 0, "ticket uses the CTS4P-I1- prefix");
+    std::printf("  ticket length: %zu chars\n", ticket.size());
+    std::ofstream(ticket_file) << ticket;
+    c.check(wait_until(any_ready, 60s), "guest connected through iroh and handshake done");
+    c.check(wait_until([](const json& s) { return has_chat(s, "oi via iroh"); }, 15s), "received guest chat over iroh");
+    fn<int32_t (*)(const char*)>("cts4p_session_chat")("olá iroh host");
+    c.check(wait_until([](const json& s) { return !s["session"].value("iroh_path", "").empty(); }, 10s), "iroh reports the path");
+    std::printf("  path: %s\n", status()["session"].value("iroh_path", "").c_str());
+    std::this_thread::sleep_for(2s);
+    fn<int32_t (*)()>("cts4p_session_leave")();
+    exit_with(c, "iroh host");
+}
+
+void run_iroh_join(const std::string& ticket_file) {
+    test::Checker c;
+    start_runtime("irohguest", "ws://127.0.0.1:8787/ws");
+    std::string ticket;
+    for (int i = 0; i < 600 && ticket.empty(); ++i) {
+        std::ifstream(ticket_file) >> ticket;
+        if (ticket.empty()) std::this_thread::sleep_for(100ms);
+    }
+    c.check(!ticket.empty(), "read ticket from host");
+    if (ticket.empty()) exit_with(c, "iroh guest");
+    c.check(fn<int32_t (*)(const char*)>("cts4p_session_join_iroh")("CTS4P-I1-notvalid") == 0, "rejects a bad ticket");
+    c.check(fn<int32_t (*)(const char*)>("cts4p_session_join_iroh")(ticket.c_str()) == 1, "accepted iroh ticket");
+    const bool ready = wait_until(any_ready, 60s);
+    c.check(ready, "connected to host through iroh");
+    if (!ready) std::printf("  error: %s\n", status()["session"].value("error", "").c_str());
+    fn<int32_t (*)(const char*)>("cts4p_session_chat")("oi via iroh");
+    c.check(wait_until([](const json& s) { return has_chat(s, "olá iroh host"); }, 15s), "received host chat over iroh");
+    c.check(wait_until([](const json& s) { return first_rtt(s) >= 0; }, 10s), "RTT measured over iroh");
+    const bool closed = wait_until([](const json& s) { return !any_ready(s); }, 20s);
+    c.check(closed, "saw iroh host leave");
+    exit_with(c, "iroh guest");
+}
+
 int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "loopback";
     if (mode == "loopback" || mode == "signaling")
@@ -535,6 +583,8 @@ int main(int argc, char** argv) {
     if (mode == "directjoin" && argc > 2) run_direct_join(argv[2]);
     if (mode == "p2phost" && argc > 3) run_p2p_host(argv[2], argv[3]);
     if (mode == "p2pjoin" && argc > 3) run_p2p_join(argv[2], argv[3]);
+    if (mode == "irohhost" && argc > 2) run_iroh_host(argv[2]);
+    if (mode == "irohjoin" && argc > 2) run_iroh_join(argv[2]);
     if ((mode == "p4host" || mode == "p4join") && argc > 4) run_p4(mode == "p4host" ? "host" : "guest", argv[2], argv[3], argv[4]);
     if ((mode == "p3host" || mode == "p3join") && argc > 3) run_p3(mode == "p3host" ? "host" : "guest", argv[2], argv[3]);
     if ((mode == "host" || mode == "join") && argc > 3) {

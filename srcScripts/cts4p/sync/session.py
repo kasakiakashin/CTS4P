@@ -43,6 +43,8 @@ def handle_event(event):
         _set_role(data.get("mode", "idle"))
     elif name == "peer_ready":
         _on_peer_ready(data)
+    elif name == "iroh_error":
+        log.notice("Convite: {}".format(data.get("error") or "falhou"))
     elif name == "peer_left":
         if state.is_host:
             host.on_peer_left(data.get("id", ""))

@@ -55,6 +55,7 @@ char g_direct_addr_buf[128] = {};
 int g_direct_port = 7777;
 char g_p2p_offer_buf[4096] = {};
 char g_p2p_answer_buf[4096] = {};
+char g_iroh_ticket_buf[256] = {};
 char g_sig_url_buf[256] = {};
 char g_ice_buf[512] = {};
 char g_chat_buf[256] = {};
@@ -339,12 +340,40 @@ void draw_idle_direct(const ui::ViewModel& vm) {
     th::end_card();
 }
 
+void draw_idle_iroh() {
+    auto& session = net::Session::instance();
+    const float w = (ImGui::GetContentRegionAvail().x - 12) * 0.5f;
+
+    th::begin_card("create_iroh", {w, 214});
+    th::heading(th::kIconHome, "Hospedar (convite rápido)");
+    th::muted("Gera um convite e já copia. Seu amigo só cola e entra: sem VPN, sem abrir portas, sem resposta de volta.");
+    ImGui::SetCursorPosY(ImGui::GetWindowHeight() - 52);
+    if (th::primary_button(std::format("{}  Criar convite", th::kIconAdd).c_str(), {-1, 38})) session.host_iroh();
+    th::end_card();
+
+    ImGui::SameLine(0, 12);
+    th::begin_card("join_iroh", {w, 214});
+    th::heading(th::kIconEnter, "Entrar com convite");
+    th::muted("Cole o convite (CTS4P-I1-...). Se deixar vazio, uso o que estiver copiado.");
+    ImGui::Spacing();
+    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 66);
+    const bool enter = ImGui::InputTextWithHint("##irohticket", "CTS4P-I1-...", g_iroh_ticket_buf, sizeof(g_iroh_ticket_buf),
+                                                ImGuiInputTextFlags_EnterReturnsTrue);
+    ImGui::SameLine(0, 6);
+    if (th::ghost_button("Colar##i", {60, 0})) paste_clipboard_into(g_iroh_ticket_buf, sizeof(g_iroh_ticket_buf));
+    ImGui::SetCursorPosY(ImGui::GetWindowHeight() - 52);
+    if (th::primary_button(std::format("{}  Entrar", th::kIconEnter).c_str(), {-1, 38}) || enter) {
+        if (session.join_iroh(g_iroh_ticket_buf)) g_iroh_ticket_buf[0] = '\0';
+    }
+    th::end_card();
+}
+
 void draw_idle_p2p() {
     auto& session = net::Session::instance();
     const float w = (ImGui::GetContentRegionAvail().x - 12) * 0.5f;
 
     th::begin_card("create_p2p", {w, 214});
-    th::heading(th::kIconLink, "Hospedar (P2P sem VPN)");
+    th::heading(th::kIconLink, "Hospedar (P2P manual)");
     th::muted("Gera um convite para mandar no Discord/WhatsApp. Conecta direto pela internet, sem VPN e sem servidor.");
     ImGui::SetCursorPosY(ImGui::GetWindowHeight() - 52);
     if (th::primary_button(std::format("{}  Criar convite P2P", th::kIconAdd).c_str(), {-1, 38})) {
@@ -356,10 +385,10 @@ void draw_idle_p2p() {
     ImGui::SameLine(0, 12);
     th::begin_card("join_p2p", {w, 214});
     th::heading(th::kIconEnter, "Entrar com convite P2P");
-    th::muted("Cole o convite (CTS4P-O1-...) que o host enviou.");
+    th::muted("Cole o convite (CTS4P-O2-...) que o host enviou.");
     ImGui::Spacing();
     ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 66);
-    const bool enter = ImGui::InputTextWithHint("##p2poffer", "CTS4P-O1-...", g_p2p_offer_buf, sizeof(g_p2p_offer_buf),
+    const bool enter = ImGui::InputTextWithHint("##p2poffer", "CTS4P-O2-...", g_p2p_offer_buf, sizeof(g_p2p_offer_buf),
                                                 ImGuiInputTextFlags_EnterReturnsTrue);
     ImGui::SameLine(0, 6);
     if (th::ghost_button("Colar##o", {60, 0})) paste_clipboard_into(g_p2p_offer_buf, sizeof(g_p2p_offer_buf));
@@ -437,6 +466,31 @@ void draw_active_room_card(const ui::ViewModel& vm) {
             ImGui::TextColored(th::kAccent, "%s", s.room.c_str());
             ImGui::PopFont();
         }
+    } else if (s.kind == ConnectionKind::Iroh) {
+        th::heading(th::kIconLink, s.mode == SessionMode::Hosting ? "Convite rápido (Host)" : "Convite rápido");
+        if (s.iroh_busy) {
+            ImGui::TextColored(th::kWarn, "%s  %s", th::kIconSync,
+                               s.mode == SessionMode::Hosting ? "Conectando à rede iroh e gerando convite..." : "Procurando o host pela internet...");
+        } else if (s.mode == SessionMode::Hosting && !s.p2p_local_code.empty()) {
+            ImGui::TextColored(th::kAccent, "%s  Convite pronto (já copiado). Mande no Discord/WhatsApp:", th::kIconCheck);
+            ImGui::PushFont(th::strong(), 0.0f);
+            ImGui::TextWrapped("%s", s.p2p_local_code.c_str());
+            ImGui::PopFont();
+            if (th::primary_button(std::format("{}  Copiar convite", th::kIconCopy).c_str())) {
+                ImGui::SetClipboardText(s.p2p_local_code.c_str());
+                session.notice("Convite copiado! Envie para seu amigo.");
+            }
+            ImGui::SameLine();
+            th::muted("Vale para vários amigos enquanto a sala estiver aberta.");
+        }
+        if (!s.iroh_path.empty()) {
+            const bool direct = s.iroh_path == "direct";
+            th::pill(direct ? "Direto (P2P)" : "Via relay", direct ? th::kAccent : th::kWarn);
+            if (!direct) {
+                ImGui::SameLine(0, 10);
+                th::muted("Os roteadores bloquearam a conexão direta; usando relay público do iroh.");
+            }
+        }
     } else if (s.kind == ConnectionKind::P2PManual) {
         th::heading(th::kIconLink, s.mode == SessionMode::Hosting ? "Sala P2P Direta (Host)" : "Conexão P2P Direta");
         if (s.p2p_gathering) {
@@ -450,9 +504,9 @@ void draw_active_room_card(const ui::ViewModel& vm) {
             ImGui::SameLine();
             th::muted("(%zu caracteres)", s.p2p_local_code.size());
             ImGui::Spacing();
-            ImGui::TextUnformatted("2. Cole a resposta (CTS4P-A1-...) que seu amigo mandou de volta:");
+            ImGui::TextUnformatted("2. Cole a resposta (CTS4P-A2-...) que seu amigo mandou de volta:");
             ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 168);
-            const bool enter = ImGui::InputTextWithHint("##p2pans", "CTS4P-A1-...", g_p2p_answer_buf, sizeof(g_p2p_answer_buf),
+            const bool enter = ImGui::InputTextWithHint("##p2pans", "CTS4P-A2-...", g_p2p_answer_buf, sizeof(g_p2p_answer_buf),
                                                         ImGuiInputTextFlags_EnterReturnsTrue);
             ImGui::SameLine(0, 6);
             if (th::ghost_button("Colar##a", {60, 0})) paste_clipboard_into(g_p2p_answer_buf, sizeof(g_p2p_answer_buf));
@@ -514,26 +568,28 @@ void tab_room(const ui::ViewModel& vm) {
     if (s.mode == SessionMode::Idle) {
         const std::string& cm = vm.connection_mode.empty() ? config().connection_mode : vm.connection_mode;
         const float bw = (ImGui::GetContentRegionAvail().x - 16) / 3.0f;
+        if (mode_pill_button("Convite rápido", cm == "iroh", bw)) {
+            config().connection_mode = "iroh";
+            config().save(config_path());
+        }
+        ImGui::SameLine(0, 8);
         if (mode_pill_button("Direto / VPN", cm == "direct", bw)) {
             config().connection_mode = "direct";
             config().save(config_path());
             session.refresh_local_addresses();
         }
         ImGui::SameLine(0, 8);
-        if (mode_pill_button("P2P Direto", cm == "p2p", bw)) {
+        if (mode_pill_button("P2P manual", cm == "p2p", bw)) {
             config().connection_mode = "p2p";
-            config().save(config_path());
-        }
-        ImGui::SameLine(0, 8);
-        if (mode_pill_button("Sala CTS-XXXX", cm == "signaling", bw)) {
-            config().connection_mode = "signaling";
             config().save(config_path());
         }
         ImGui::Spacing();
 
+        // "signaling" (CTS-XXXX rooms) needs a server of your own; still reachable via config.json.
         if (cm == "p2p") draw_idle_p2p();
         else if (cm == "signaling") draw_idle_signaling(vm);
-        else draw_idle_direct(vm);
+        else if (cm == "direct") draw_idle_direct(vm);
+        else draw_idle_iroh();
     } else {
         draw_active_room_card(vm);
         ImGui::Spacing();

@@ -20,3 +20,6 @@ __pycache__/
 *.iml
 *.out
 *.log
+
+# Rust build output (iroh shim; the CMake build uses native/build/iroh_target)
+native/iroh_link/target/

@@ -1,0 +1,3 @@
+# Link the MSVC runtime statically, matching winmm.dll (/MT).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

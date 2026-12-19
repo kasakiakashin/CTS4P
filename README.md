@@ -1,10 +1,11 @@
 # CTS4P — Co-op The Sims 4 Players
 
-Mod que deixa dois ou mais jogadores no **mesmo mundo do The Sims 4**: cada um controla os próprios Sims, o host simula e o convidado vê tudo em tempo real. Suporta **3 modos de conexão** direto pelo painel dentro do jogo (tecla `INSERT`):
+Mod que deixa dois ou mais jogadores no **mesmo mundo do The Sims 4**: cada um controla os próprios Sims, o host simula e o convidado vê tudo em tempo real. Suporta **4 modos de conexão** direto pelo painel dentro do jogo (tecla `INSERT`):
 
-1. **Direto / VPN (Radmin VPN, Tailscale, ZeroTier, Hamachi ou LAN):** conexão TCP direta por `IP:Porta`, sem servidor externo. O CTS4P detecta e rotula automaticamente seus IPs de VPN e rede local com botão de copiar.
-2. **P2P Direto (sem VPN e sem servidor):** conexão WebRTC P2P com códigos de convite/resposta (`CTS4P-O2-...` / `CTS4P-A2-...`) para colar no Discord/WhatsApp.
-3. **Sala `CTS-XXXX` (WebRTC + sinalização):** código curto via Cloudflare Worker gratuito ou servidor Python local.
+1. **Convite rápido (padrão, sem servidor e sem VPN):** o host clica em **Criar convite** e o convite `CTS4P-I1-...` (62 caracteres) já vai para a área de transferência; o amigo só cola e entra, sem código de volta. Usa [iroh](https://github.com/n0-computer/iroh): conexão QUIC P2P com *hole punching* e, se os dois estiverem atrás de CGNAT/NAT simétrico, cai sozinho para os relays públicos gratuitos do iroh. Nenhum servidor nosso.
+2. **Direto / VPN (Radmin VPN, Tailscale, ZeroTier, Hamachi ou LAN):** conexão TCP direta por `IP:Porta`, sem servidor externo. O CTS4P detecta e rotula automaticamente seus IPs de VPN e rede local com botão de copiar.
+3. **P2P manual (sem VPN e sem servidor):** conexão WebRTC P2P com códigos de convite/resposta (`CTS4P-O2-...` / `CTS4P-A2-...`) para colar no Discord/WhatsApp.
+4. **Sala `CTS-XXXX` (WebRTC + sinalização, avançado):** código curto via servidor próprio (Cloudflare Worker ou Python); só aparece se `connection_mode` for `signaling` no `config.json`.
 
 Feito sobre o antigo [ts4multiplayer](https://github.com/dptetc/ts4mp) (Python, 2019) e reescrito para a versão atual do jogo (**1.129.39.1030**, 64-bit, DX11, Python 3.7).
 
@@ -45,6 +46,7 @@ Validado em dezembro de 2026 com dois PCs reais, jogo 1.130.60.
 | Recurso | Estado |
 |---|---|
 | Proxy `winmm.dll`, overlay DX11 (INSERT), loopback 127.0.0.1 | ✅ validado no jogo real |
+| **Convite rápido (iroh)**: convite de mão única, hole punching QUIC + relay | ✅ testado entre 2 processos pela internet; falta confirmar entre 2 PCs |
 | **P2P Direto** sem VPN e sem servidor (códigos de convite/resposta) | ✅ validado entre 2 PCs |
 | Códigos P2P curtos (v2, ~230 caracteres em vez de ~680) | ✅ testado entre 2 processos; falta confirmar entre 2 PCs |
 | **Conexão Direta** TCP (Radmin/VPN/LAN) | ✅ validado entre 2 PCs (Radmin) |
@@ -78,10 +80,14 @@ Desinstalar: `instalar.bat` > **2**. Remove só os arquivos do CTS4P e restaura 
 
 Abra o painel com `INSERT` > aba **Sala** e escolha o modo de conexão:
 
+* **Convite rápido (recomendado):**
+  1. **Host:** entre no lote > **Criar convite**. O convite `CTS4P-I1-...` já fica copiado: cole no Discord/WhatsApp.
+  2. **Convidado:** cole o convite > **Entrar** (com o campo vazio, ele usa o que estiver copiado).
+  3. O painel mostra **Direto (P2P)** ou **Via relay** (quando os roteadores bloqueiam a conexão direta). O mesmo convite vale para vários amigos enquanto a sala estiver aberta.
 * **Direto / VPN (mais simples com Radmin VPN, Tailscale, Hamachi ou LAN):**
   1. **Host:** entre no lote > escolha a porta (padrão `7777`) > **Abrir servidor** > copie seu IP do Radmin/VPN/LAN mostrado no painel.
   2. **Convidado:** cole o `IP:Porta` > **Conectar**.
-* **P2P Direto (sem VPN e sem servidor):**
+* **P2P manual (sem VPN e sem servidor):**
   1. **Host:** clique em **Criar convite P2P**, copie o código `CTS4P-O2-...` e mande no Discord/WhatsApp.
   2. **Convidado:** cole o convite, clique em **Gerar resposta**, copie o `CTS4P-A2-...` e mande de volta.
   3. **Host:** cole a resposta e clique em **Confirmar**.
@@ -92,11 +98,11 @@ Abra o painel com `INSERT` > aba **Sala** e escolha o modo de conexão:
 
 Quando o save do host chegar ao convidado: **Carregar Jogo > "CTS4P - \<host\>"**.
 
-Console (`Ctrl+Shift+C`): `cts4p.status`, `cts4p.resync`.
+Console (`Ctrl+Shift+C`): `cts4p.host` (cria o convite rápido e copia), `cts4p.join [convite]` (sem convite: usa a área de transferência), `cts4p.leave`, `cts4p.status`, `cts4p.resync`, `cts4p.unpause`.
 
 ## Compilar (desenvolvedores)
 
-Requisitos: Windows 10/11 x64, **Visual Studio 2022** (Desenvolvimento para desktop com C++), CMake ≥ 3.25 e **The Sims 4 instalado** (o `.ts4script` é compilado com o Python 3.7 do próprio jogo). Para `-FullTests`, também Python 3 no PATH.
+Requisitos: Windows 10/11 x64, **Visual Studio 2022** (Desenvolvimento para desktop com C++), CMake ≥ 3.25, **Rust estável** (`rustup`, alvo `x86_64-pc-windows-msvc`; compila o módulo iroh em `native/iroh_link`) e **The Sims 4 instalado** (o `.ts4script` é compilado com o Python 3.7 do próprio jogo). Para `-FullTests`, também Python 3 no PATH.
 
 ```powershell
 .\build_all.bat              # compila (Release x64, /W4 /WX), testa e gera dist\cts4p-<versão>.zip
@@ -105,7 +111,7 @@ Requisitos: Windows 10/11 x64, **Visual Studio 2022** (Desenvolvimento para desk
 .\build_all.bat -Install     # instala neste PC usando o próprio instalador do pacote
 ```
 
-A primeira compilação baixa e compila as dependências via vcpkg (~10 min): MinHook, Dear ImGui, libdatachannel (com patch para verificar TLS no Windows, em `native/ports/`), OpenSSL, zstd e nlohmann-json, todas estáticas. A saída é uma única `winmm.dll`.
+A primeira compilação baixa e compila as dependências via vcpkg (~10 min): MinHook, Dear ImGui, libdatachannel (com patch para verificar TLS no Windows, em `native/ports/`), OpenSSL, zstd e nlohmann-json, todas estáticas, e o CMake chama o `cargo` para compilar `native/iroh_link` (iroh 1.x em Rust, CRT estático) como biblioteca estática. A saída continua sendo uma única `winmm.dll`: o jogador não instala Python, pip nem nada extra.
 
 ### Testes
 

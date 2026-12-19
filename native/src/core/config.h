@@ -11,7 +11,7 @@ namespace cts4p {
 
 struct Config {
     // Preferred connection tab in the overlay: "direct" (Radmin/VPN/LAN), "p2p" (serverless copy-paste), "signaling" (CTS-XXXX).
-    std::string connection_mode = "direct";
+    std::string connection_mode = "iroh";  // iroh | direct | p2p | signaling
     // Default TCP port for Direct / VPN hosting.
     uint16_t direct_port = 7777;
     // Last IP:Port used to connect in Direct / VPN mode.

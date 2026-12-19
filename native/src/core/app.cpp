@@ -119,6 +119,7 @@ const char* kind_name(net::ConnectionKind k) {
         case net::ConnectionKind::Direct: return "direct";
         case net::ConnectionKind::P2PManual: return "p2p";
         case net::ConnectionKind::Signaling: return "signaling";
+        case net::ConnectionKind::Iroh: return "iroh";
     }
     return "?";
 }
@@ -202,6 +203,9 @@ std::string status_json() {
                    {"p2p_local_code", snap.p2p_local_code},
                    {"p2p_gathering", snap.p2p_gathering},
                    {"p2p_waiting_answer", snap.p2p_waiting_answer},
+                   {"iroh_busy", snap.iroh_busy},
+                   {"iroh_path", snap.iroh_path},
+                   {"iroh_rtt_ms", snap.iroh_rtt_ms},
                    {"peers", peers},
                    {"chat", chat},
                    {"compat", compat}}},

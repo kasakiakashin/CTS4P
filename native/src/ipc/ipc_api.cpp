@@ -123,6 +123,17 @@ CTS4P_API int32_t cts4p_session_p2p_answer(const char* answer_code) {
     return net::Session::instance().p2p_accept_answer(answer_code) ? 1 : 0;
 }
 
+CTS4P_API int32_t cts4p_session_host_iroh() {
+    if (!app::started()) return 0;
+    net::Session::instance().host_iroh();
+    return 1;
+}
+
+CTS4P_API int32_t cts4p_session_join_iroh(const char* ticket) {
+    if (!app::started()) return 0;
+    return net::Session::instance().join_iroh(ticket ? ticket : "") ? 1 : 0;
+}
+
 CTS4P_API int32_t cts4p_session_leave() {
     net::Session::instance().leave();
     return 1;

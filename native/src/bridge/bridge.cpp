@@ -117,6 +117,15 @@ void handle_request(const json& req) {
         build::set_local_build_mode(req.value("on", false));
     } else if (op == "lot_hash") {
         build::set_lot_hash({req.value("local", ""), req.value("summary", ""), req.value("last_heal", ""), -1});
+    } else if (op == "iroh_host") {
+        net::Session::instance().host_iroh();
+    } else if (op == "iroh_join") {
+        if (!net::Session::instance().join_iroh(req.value("ticket", ""))) {
+            const auto snap = net::Session::instance().snapshot();
+            post_event(json{{"ev", "iroh_error"}, {"error", snap.error}});
+        }
+    } else if (op == "leave") {
+        net::Session::instance().leave();
     } else if (op == "status") {
         post_event(json{{"ev", "status"}, {"status", json::parse(app::status_json(), nullptr, false)}});
     } else {

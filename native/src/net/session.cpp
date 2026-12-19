@@ -14,6 +14,7 @@
 #include "core/config.h"
 #include "core/log.h"
 #include "diag/diagnostics.h"
+#include "net/iroh_link.h"
 #include "net/p2p_code.h"
 #include "net/room_code.h"
 #include "sync/save_transfer.h"
@@ -28,6 +29,8 @@ constexpr auto kTick = std::chrono::milliseconds(250);
 constexpr auto kPingEvery = std::chrono::milliseconds(1000);
 constexpr auto kRosterEvery = std::chrono::milliseconds(2000);
 constexpr auto kHandshakeTimeout = std::chrono::seconds(25);
+// iroh dials by public key (DNS lookup + hole punching, relay fallback) before TCP bytes flow.
+constexpr auto kIrohHandshakeTimeout = std::chrono::seconds(55);
 constexpr auto kManualP2PGatherFallback = std::chrono::seconds(5);
 constexpr auto kManualP2PIdleTimeout = std::chrono::minutes(5);
 constexpr size_t kChatHistory = 200;
@@ -94,6 +97,52 @@ bool parse_host_port(const std::string& raw, uint16_t default_port, std::string&
     host_out = std::move(host);
     port_out = port;
     return true;
+}
+
+std::string read_clipboard_text() {
+    std::string out;
+    if (!OpenClipboard(nullptr)) return out;
+    if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
+        if (const auto* w = static_cast<const wchar_t*>(GlobalLock(h))) {
+            const int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
+            if (n > 1) {
+                out.resize(static_cast<size_t>(n - 1));
+                WideCharToMultiByte(CP_UTF8, 0, w, -1, out.data(), n, nullptr, nullptr);
+            }
+            GlobalUnlock(h);
+        }
+    }
+    CloseClipboard();
+    return out;
+}
+
+bool write_clipboard_text(const std::string& text) {
+    const int n = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, nullptr, 0);
+    if (n <= 0 || !OpenClipboard(nullptr)) return false;
+    bool ok = false;
+    EmptyClipboard();
+    if (HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, static_cast<size_t>(n) * sizeof(wchar_t))) {
+        if (auto* w = static_cast<wchar_t*>(GlobalLock(mem))) {
+            MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, w, n);
+            GlobalUnlock(mem);
+            ok = SetClipboardData(CF_UNICODETEXT, mem) != nullptr;
+        }
+        if (!ok) GlobalFree(mem);
+    }
+    CloseClipboard();
+    return ok;
+}
+
+void iroh_log(int32_t level, const char* msg) {
+    if (msg == nullptr) return;
+    if (level >= 2) log::warn("{}", msg);
+    else log::info("{}", msg);
+}
+
+json iroh_status() {
+    char buf[4096]{};
+    if (!cts4p_iroh_status(buf, sizeof(buf))) return json::object();
+    return json::parse(buf, nullptr, false);
 }
 
 }  // namespace
@@ -163,6 +212,7 @@ void Session::reset_locked(SessionMode mode, ConnectionKind kind, std::string ro
     p2p_local_code_.clear();
     p2p_gathering_ = false;
     p2p_waiting_answer_ = false;
+    iroh_busy_ = false;
     ++generation_;
 }
 
@@ -183,38 +233,16 @@ bool Session::host_direct(uint16_t port) {
         return false;
     }
 
-    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (s == INVALID_SOCKET) {
+    uintptr_t sock = ~uintptr_t{0};
+    uint16_t bound = 0;
+    std::string open_err;
+    if (!open_listener(false, port, sock, bound, open_err)) {
         std::scoped_lock lock(mutex_);
-        error_ = std::format("Não foi possível criar socket TCP (erro {}).", WSAGetLastError());
+        error_ = open_err;
         status_ = "Erro";
         return false;
     }
-    int one = 1;
-    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one), sizeof(one));
-
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port = htons(port);
-    if (bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
-        const int err = WSAGetLastError();
-        closesocket(s);
-        std::scoped_lock lock(mutex_);
-        error_ = err == WSAEADDRINUSE
-                     ? std::format("A porta {} já está em uso. Escolha outra porta (ex.: {}).", port, port + 1)
-                     : std::format("Não foi possível abrir a porta {} (erro {}).", port, err);
-        status_ = "Erro";
-        return false;
-    }
-    if (listen(s, SOMAXCONN) == SOCKET_ERROR) {
-        const int err = WSAGetLastError();
-        closesocket(s);
-        std::scoped_lock lock(mutex_);
-        error_ = std::format("Falha ao escutar na porta {} (erro {}).", port, err);
-        status_ = "Erro";
-        return false;
-    }
+    const SOCKET s = static_cast<SOCKET>(sock);
 
     auto addrs = list_local_ipv4();
     const std::string room_label = addrs.empty() ? std::format("Direto :{}", port) : std::format("{}:{}", addrs.front().ip, port);
@@ -232,6 +260,41 @@ bool Session::host_direct(uint16_t port) {
     }
     log::info("direct: listening on 0.0.0.0:{}", port);
     post_session_event();
+    return true;
+}
+
+bool Session::open_listener(bool loopback_only, uint16_t port, uintptr_t& out_sock, uint16_t& bound_port, std::string& err) {
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) {
+        err = std::format("Não foi possível criar socket TCP (erro {}).", WSAGetLastError());
+        return false;
+    }
+    if (!loopback_only) {
+        int one = 1;
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one), sizeof(one));
+    }
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(loopback_only ? INADDR_LOOPBACK : INADDR_ANY);
+    addr.sin_port = htons(port);
+    if (bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
+        const int e = WSAGetLastError();
+        closesocket(s);
+        err = e == WSAEADDRINUSE ? std::format("A porta {} já está em uso. Escolha outra porta (ex.: {}).", port, port + 1)
+                                 : std::format("Não foi possível abrir a porta {} (erro {}).", port, e);
+        return false;
+    }
+    if (listen(s, SOMAXCONN) == SOCKET_ERROR) {
+        const int e = WSAGetLastError();
+        closesocket(s);
+        err = std::format("Falha ao escutar na porta {} (erro {}).", port, e);
+        return false;
+    }
+    sockaddr_in actual{};
+    int len = sizeof(actual);
+    getsockname(s, reinterpret_cast<sockaddr*>(&actual), &len);
+    bound_port = ntohs(actual.sin_port);
+    out_sock = static_cast<uintptr_t>(s);
     return true;
 }
 
@@ -335,6 +398,149 @@ bool Session::join_direct(const std::string& address) {
     }
     log::info("direct: connecting to {}", formatted);
     post_session_event();
+    return true;
+}
+
+// ------------------------------------------------------------------ Mode 4: Quick invite (iroh)
+void Session::host_iroh() {
+    leave("nova sala");
+    if (!ensure_winsock()) {
+        std::scoped_lock lock(mutex_);
+        error_ = "Falha ao inicializar rede do Windows (Winsock).";
+        status_ = "Erro";
+        return;
+    }
+    // Guests arrive through the iroh tunnel, which connects to this loopback-only listener.
+    uintptr_t sock = ~uintptr_t{0};
+    uint16_t port = 0;
+    std::string err;
+    if (!open_listener(true, 0, sock, port, err)) {
+        std::scoped_lock lock(mutex_);
+        error_ = err;
+        status_ = "Erro";
+        return;
+    }
+    uint64_t gen = 0;
+    {
+        std::scoped_lock lock(mutex_);
+        reset_locked(SessionMode::Hosting, ConnectionKind::Iroh, "Convite rápido");
+        listen_sock_ = sock;
+        iroh_busy_ = true;
+        status_ = "Gerando convite (conectando à rede iroh)...";
+        gen = generation_;
+        accept_thread_ = std::thread([this, gen, sock] { accept_loop(gen, sock); });
+    }
+    post_session_event();
+    log::info("iroh: host loopback listener on 127.0.0.1:{}", port);
+
+    std::thread([this, gen, port] {
+        cts4p_iroh_set_logger(&iroh_log);
+        char ticket[256]{};
+        char err_buf[512]{};
+        const bool ok = cts4p_iroh_host(port, ticket, sizeof(ticket), err_buf, sizeof(err_buf)) != 0;
+        bool stale = false;
+        bool stop_stale = false;
+        {
+            std::scoped_lock lock(mutex_);
+            stale = gen != generation_;
+            // A newer quick-invite start closes this endpoint itself (starts are serialized in Rust).
+            stop_stale = stale && ok && (kind_ != ConnectionKind::Iroh || mode_ == SessionMode::Idle);
+            if (!stale) {
+                iroh_busy_ = false;
+                if (ok) {
+                    p2p_local_code_ = ticket;
+                    status_ = "Convite pronto! Já foi copiado: mande para seu amigo colar em 'Entrar'.";
+                } else {
+                    error_ = err_buf;
+                    status_ = "Erro";
+                }
+            }
+        }
+        if (stale) {
+            if (stop_stale) cts4p_iroh_stop();
+            return;
+        }
+        if (ok) {
+            const bool copied = write_clipboard_text(ticket);
+            notice(copied ? "Convite copiado! Cole no Discord/WhatsApp." : "Convite pronto! Clique em Copiar.");
+            bridge::post_event(json{{"ev", "iroh_ticket"}, {"ticket", ticket}, {"copied", copied}});
+        } else {
+            leave("falha no iroh");
+            std::scoped_lock lock(mutex_);
+            error_ = err_buf;
+            status_ = "Erro";
+        }
+        post_session_event();
+    }).detach();
+}
+
+bool Session::join_iroh(const std::string& raw_ticket) {
+    std::string ticket = trim(raw_ticket);
+    if (ticket.empty()) ticket = trim(read_clipboard_text());
+    if (ticket.empty() || !cts4p_iroh_ticket_valid(ticket.c_str())) {
+        std::scoped_lock lock(mutex_);
+        error_ = ticket.empty() ? "Cole o convite (CTS4P-I1-...) que o host enviou."
+                                : "Convite inválido. Peça para o host copiar de novo (começa com CTS4P-I1-).";
+        return false;
+    }
+    leave("trocando de sala");
+    if (!ensure_winsock()) {
+        std::scoped_lock lock(mutex_);
+        error_ = "Falha ao inicializar rede do Windows (Winsock).";
+        return false;
+    }
+    uint64_t gen = 0;
+    {
+        std::scoped_lock lock(mutex_);
+        reset_locked(SessionMode::Joining, ConnectionKind::Iroh, "Convite rápido");
+        host_signal_id_ = "host";
+        iroh_busy_ = true;
+        status_ = "Procurando o host pela internet...";
+        gen = generation_;
+    }
+    post_session_event();
+
+    // Binding the endpoint touches the network stack: keep it off the render/UI thread.
+    std::thread([this, gen, ticket] {
+        cts4p_iroh_set_logger(&iroh_log);
+        uint16_t port = 0;
+        char err_buf[512]{};
+        if (!cts4p_iroh_join(ticket.c_str(), &port, err_buf, sizeof(err_buf))) {
+            {
+                std::scoped_lock lock(mutex_);
+                if (gen != generation_) return;
+                mode_ = SessionMode::Idle;
+                iroh_busy_ = false;
+                error_ = err_buf;
+                status_ = "Erro";
+            }
+            post_session_event();
+            return;
+        }
+        LocalIdentity me;
+        {
+            std::scoped_lock lock(mutex_);
+            if (gen != generation_) {
+                // Left (or switched rooms) while binding: drop this tunnel unless a new iroh session owns it.
+                if (kind_ != ConnectionKind::Iroh || mode_ == SessionMode::Idle) cts4p_iroh_stop();
+                return;
+            }
+            me.name = local_name_;
+            me.role = "guest";
+            me.game_version = game_version_;
+        }
+        LinkCallbacks cb;
+        cb.on_state = [this](const std::string& id, LinkState st) { on_link_state(id, st); };
+        cb.on_message = [this](const std::string& id, const Message& m) { on_link_message(id, m); };
+        auto link = PeerLink::create_direct_connect("host", "127.0.0.1", port, std::move(me), std::move(cb));
+        {
+            std::scoped_lock lock(mutex_);
+            if (gen == generation_) links_["host"] = link;
+            else link->close("cancelado");
+        }
+        log::info("iroh: guest tunnel on 127.0.0.1:{}", port);
+        post_session_event();
+    }).detach();
     return true;
 }
 
@@ -711,6 +917,7 @@ std::shared_ptr<PeerLink> Session::make_link(const std::string& remote_id, bool 
 void Session::on_link_state(const std::string& id, LinkState s) {
     std::string name;
     bool notify_idle = false;
+    bool stop_iroh = false;
     {
         std::scoped_lock lock(mutex_);
         auto it = links_.find(id);
@@ -723,11 +930,20 @@ void Session::on_link_state(const std::string& id, LinkState s) {
                 p2p_gathering_ = false;
                 p2p_waiting_answer_ = false;
             }
+            if (kind_ == ConnectionKind::Iroh) iroh_busy_ = false;
             status_ = mode_ == SessionMode::Hosting ? "Sala " + room_ + " - jogador conectado!" : "Conectado ao host!";
         } else if (terminal(s) && mode_ == SessionMode::Joining && id == host_signal_id_) {
             status_ = "Conexão com o host encerrada";
             if (s != LinkState::Closed) error_ = it->second->info().error;
-            if (kind_ == ConnectionKind::Direct || kind_ == ConnectionKind::P2PManual) {
+            if (kind_ == ConnectionKind::Iroh) {
+                // The tunnel knows why (host unreachable, relay down...); TCP only sees a reset.
+                const json st = iroh_status();
+                const std::string why = st.is_object() ? st.value("error", "") : "";
+                if (!why.empty() && st.value("state", "") == "failed") error_ = why;
+                iroh_busy_ = false;
+                stop_iroh = true;
+            }
+            if (kind_ == ConnectionKind::Direct || kind_ == ConnectionKind::P2PManual || kind_ == ConnectionKind::Iroh) {
                 mode_ = SessionMode::Idle;
                 p2p_local_code_.clear();
                 p2p_gathering_ = false;
@@ -741,6 +957,7 @@ void Session::on_link_state(const std::string& id, LinkState s) {
             if (s != LinkState::Closed && !it->second->info().error.empty()) error_ = it->second->info().error;
         }
     }
+    if (stop_iroh) cts4p_iroh_stop();
     if (name.empty()) name = "Jogador";
     std::shared_ptr<PeerLink> link;
     std::string role;
@@ -927,6 +1144,7 @@ void Session::leave(const std::string& reason) {
     uintptr_t listen_sock = ~uintptr_t{0};
     std::thread accept_t;
     bool was_active = false;
+    bool stop_iroh = false;
     {
         std::scoped_lock lock(mutex_);
         for (auto& [id, link] : links_) links.push_back(link);
@@ -935,6 +1153,8 @@ void Session::leave(const std::string& reason) {
         sig.swap(signaling_);
         close_listener_locked(listen_sock, accept_t);
         was_active = mode_ != SessionMode::Idle;
+        stop_iroh = kind_ == ConnectionKind::Iroh && was_active;
+        iroh_busy_ = false;
         if (was_active) status_ = "Desconectado";
         mode_ = SessionMode::Idle;
         roster_.clear();
@@ -950,6 +1170,7 @@ void Session::leave(const std::string& reason) {
         else accept_t.join();
     }
     for (auto& link : links) link->close(reason);
+    if (stop_iroh) cts4p_iroh_stop();
     if (sig) sig->close();
     if (was_active) post_session_event();
 }
@@ -998,10 +1219,13 @@ void Session::tick_loop(std::stop_token stop) {
             const PeerInfo info = link->info();
             if (!terminal(info.state) && info.state != LinkState::Ready) {
                 const bool is_manual_pending = (kind == ConnectionKind::P2PManual && link->id() == pending_p2p);
-                const auto limit = is_manual_pending ? std::chrono::duration_cast<std::chrono::seconds>(kManualP2PIdleTimeout) : kHandshakeTimeout;
+                const auto limit = is_manual_pending ? std::chrono::duration_cast<std::chrono::seconds>(kManualP2PIdleTimeout)
+                                   : kind == ConnectionKind::Iroh ? kIrohHandshakeTimeout
+                                                                  : kHandshakeTimeout;
                 if (now - info.created_at > limit) {
-                    link->close(kind == ConnectionKind::Direct
-                                    ? "tempo esgotado na conexão direta (verifique IP/porta/firewall)"
+                    link->close(kind == ConnectionKind::Direct ? "tempo esgotado na conexão direta (verifique IP/porta/firewall)"
+                                : kind == ConnectionKind::Iroh
+                                    ? "tempo esgotado procurando o host (ele ainda está com a sala aberta?)"
                                     : "tempo esgotado no handshake (NAT restritivo? use modo Direto/VPN ou configure TURN)");
                 }
             }
@@ -1060,6 +1284,7 @@ SessionSnapshot Session::snapshot() const {
         s.p2p_local_code = p2p_local_code_;
         s.p2p_gathering = p2p_gathering_;
         s.p2p_waiting_answer = p2p_waiting_answer_;
+        s.iroh_busy = iroh_busy_;
         s.local_name = local_name_;
         s.roster = roster_;
         s.chat.assign(chat_.begin(), chat_.end());
@@ -1067,6 +1292,13 @@ SessionSnapshot Session::snapshot() const {
         for (const auto& [id, link] : links_) links.push_back(link);
     }
     s.signaling_open = sig && sig->is_open();
+    if (s.kind == ConnectionKind::Iroh && s.mode != SessionMode::Idle) {
+        const json st = iroh_status();
+        if (st.is_object()) {
+            s.iroh_path = st.value("path", "");
+            s.iroh_rtt_ms = s.iroh_path.empty() ? -1.0 : st.value("rtt_ms", -1.0);
+        }
+    }
     for (auto& link : links) s.peers.push_back(link->info());
     std::scoped_lock lock(mutex_);
     for (const auto& [id, report] : compat_) s.compat.push_back({id, report});

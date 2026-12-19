@@ -115,6 +115,17 @@ if (-not $SkipTests) {
         if ($ph.ExitCode -ne 0 -or $pj.ExitCode -ne 0) { Get-Content "$p2pOffer.host.log", "$p2pOffer.join.log"; Die 'P2P direto sem servidor falhou' }
         Pass 'P2P direto sem servidor (convite/resposta) entre 2 processos'
 
+        # Quick invite (iroh) 2-process test: real QUIC endpoints via the public n0 relays/DNS (needs internet).
+        $irohTicket = Join-Path $env:TEMP 'cts4p_iroh_ticket.txt'
+        Remove-Item $irohTicket -ErrorAction SilentlyContinue
+        $ih = Start-Process (Join-Path $Release 'test_net.exe') -ArgumentList @('irohhost', "`"$irohTicket`"") -PassThru -NoNewWindow -RedirectStandardOutput "$irohTicket.host.log"
+        $null = $ih.Handle
+        $ij = Start-Process (Join-Path $Release 'test_net.exe') -ArgumentList @('irohjoin', "`"$irohTicket`"") -PassThru -NoNewWindow -RedirectStandardOutput "$irohTicket.join.log"
+        $null = $ij.Handle
+        if (-not ($ih.WaitForExit(150000) -and $ij.WaitForExit(150000))) { $ih.Kill(); $ij.Kill(); Die 'convite rápido (iroh): tempo esgotado' }
+        if ($ih.ExitCode -ne 0 -or $ij.ExitCode -ne 0) { Get-Content "$irohTicket.host.log", "$irohTicket.join.log"; Die 'convite rápido (iroh) falhou (precisa de internet)' }
+        Pass 'convite rápido (iroh) entre 2 processos'
+
         if ($FullTests) {
             $python = (Get-Command python -ErrorAction SilentlyContinue).Source
             if (-not $python) { Die '-FullTests precisa de Python 3 no PATH (servidor de sinalização local).' }

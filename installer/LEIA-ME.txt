@@ -13,20 +13,28 @@ DESINSTALAR
   Dois cliques em instalar.bat e escolha 2. Remove só os arquivos do CTS4P e
   devolve o que tiver sido substituído (por exemplo, a winmm.dll de outro mod).
 
-3 MODOS DE CONEXÃO (aba Sala)
+MODOS DE CONEXÃO (aba Sala)
+  0) Convite rápido (RECOMENDADO, sem VPN e sem servidor):
+     - Host: clique em "Criar convite". O convite CTS4P-I1-... já fica copiado:
+       cole no Discord/WhatsApp.
+     - Convidado: cole o convite e clique em "Entrar". Só isso, sem código de volta.
+     - Funciona até atrás de CGNAT: se a conexão direta for bloqueada, o mod usa
+       automaticamente um relay público gratuito (o painel mostra "Via relay").
+     - Pelo console (Ctrl+Shift+C): cts4p.host  /  cts4p.join  /  cts4p.leave
+
   1) Direto / VPN (recomendado com Radmin VPN, Tailscale, Hamachi ou rede local):
      - Não precisa de nenhum servidor externo nem configurar arquivos.
      - Host: escolha a porta (padrão 7777) e clique em "Abrir servidor".
        O CTS4P detecta automaticamente seu IP do Radmin VPN / Tailscale / LAN com botão "Copiar".
      - Convidado: cole o IP:Porta (ex.: 26.x.x.x:7777) e clique em "Conectar".
 
-  2) P2P Direto (sem VPN e sem servidor):
+  2) P2P manual (sem VPN e sem servidor):
      - Conecta direto pela internet usando códigos de convite/resposta (Discord/WhatsApp).
      - Host: clique em "Criar convite P2P", copie o código CTS4P-O2-... e envie ao amigo.
      - Convidado: cole o convite, clique em "Gerar resposta", copie o CTS4P-A2-... e mande de volta.
      - Host: cole a resposta e clique em "Confirmar". Pronto!
 
-  3) Sala CTS-XXXX (servidor de sinalização):
+  3) Sala CTS-XXXX (avançado, precisa de servidor próprio; ative em config.json):
      - Publique signaling\cloudflare\worker.js (grátis) ou rode signaling\python\server.py.
      - Configure o endereço direto no painel (Sala > Avançado > Servidor de sinalização).
 

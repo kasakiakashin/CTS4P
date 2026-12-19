@@ -23,6 +23,9 @@ def cts4p_status(_connection=None):
         out("    - {}: {}".format(name, reason[:120]))
     if bridge.available:
         status = json.loads(bridge.status() or "{}")
+        sess = status.get("session", {})
+        if sess.get("kind") == "iroh" and sess.get("mode") != "idle":
+            out("  convite: {} | caminho: {}".format(sess.get("p2p_local_code") or "-", sess.get("iroh_path") or "-"))
         out("  peers: {}".format(", ".join("{} ({})".format(p.get("name"), p.get("state")) for p in status.get("session", {}).get("peers", [])) or "-"))
 
 
@@ -50,3 +53,34 @@ def cts4p_unpause(_connection=None):
         guest_clock.release_all(g, "cts4p.unpause")
     savesync.release_pause_by_host()
     out("CTS4P: pausas dos convidados removidas")
+
+
+# ---------------------------------------------------------------- quick invite (iroh), no server/VPN
+@sims4.commands.Command("cts4p.host", command_type=sims4.commands.CommandType.Live)
+def cts4p_host(_connection=None):
+    """Opens a room and copies the invite (CTS4P-I1-...) to the clipboard."""
+    out = sims4.commands.CheatOutput(_connection)
+    if not bridge.available:
+        out("CTS4P: núcleo nativo indisponível ({})".format(bridge.error))
+        return
+    bridge.request({"op": "iroh_host"})
+    out("CTS4P: gerando convite... ele vai para a área de transferência (Ctrl+V no Discord/WhatsApp)")
+
+
+@sims4.commands.Command("cts4p.join", command_type=sims4.commands.CommandType.Live)
+def cts4p_join(ticket="", _connection=None):
+    """cts4p.join [convite]  (sem convite: usa o que estiver copiado)."""
+    out = sims4.commands.CheatOutput(_connection)
+    if not bridge.available:
+        out("CTS4P: núcleo nativo indisponível ({})".format(bridge.error))
+        return
+    bridge.request({"op": "iroh_join", "ticket": str(ticket or "")})
+    out("CTS4P: procurando o host... (acompanhe no painel, tecla INSERT)")
+
+
+@sims4.commands.Command("cts4p.leave", command_type=sims4.commands.CommandType.Live)
+def cts4p_leave(_connection=None):
+    out = sims4.commands.CheatOutput(_connection)
+    if bridge.available:
+        bridge.request({"op": "leave"})
+    out("CTS4P: saindo da sala")
